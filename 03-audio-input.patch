@@ -1,0 +1,1198 @@
+Source: PolCPP/unixnu-y700-gen3 @ 265d634c6de8aa8bb0a8d532add8c2372806d8cd
+BOE port changes, 2026-12-29. Preserve the SPDX notices of each file. See NOTICE.md.
+Side buttons, HAL playback and capture, rotation, on-screen keyboard and optional pointer helper
+
+diff --git a/boe/io/audio-status.c b/boe/io/audio-status.c
+new file mode 100644
+index 0000000..46b2ba0
+--- /dev/null
++++ b/boe/io/audio-status.c
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Local read-only CoreAudio check. UID from PolCPP hal/Tb321fuAudioPlugIn.c.
++// No client streams, permission prompts, input samples or accessory names.
++#include <CoreAudio/CoreAudio.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++
++static bool property(AudioObjectID dev, UInt32 selector, UInt32 scope, void *out, UInt32 bytes)
++{
++    AudioObjectPropertyAddress p = {selector,scope,0};
++    UInt32 n = bytes;
++    return !AudioObjectGetPropertyData(dev,&p,0,NULL,&n,out) && n == bytes;
++}
++static bool streams(AudioObjectID dev, UInt32 scope)
++{
++    AudioObjectPropertyAddress p = {kAudioDevicePropertyStreams,scope,0};
++    UInt32 bytes=0;
++    return !AudioObjectGetPropertyDataSize(dev,&p,0,NULL,&bytes) && bytes >= sizeof(AudioObjectID);
++}
++static bool adjustable(AudioObjectID dev)
++{
++    AudioObjectPropertyAddress a = {kAudioDevicePropertyVolumeScalar,kAudioObjectPropertyScopeOutput,0};
++    Boolean writable = false;
++    if (AudioObjectHasProperty(dev,&a) &&
++        !AudioObjectIsPropertySettable(dev,&a,&writable) && writable) return true;
++    a.mSelector = kAudioObjectPropertyControlList;
++    a.mScope = kAudioObjectPropertyScopeGlobal;
++    AudioObjectID controls[16];
++    UInt32 bytes = sizeof controls;
++    if (AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,controls) || bytes > sizeof controls) return false;
++    for (unsigned i=0; i < bytes/sizeof(AudioObjectID); ++i) {
++        UInt32 cls=0, scope=0;
++        if (!property(controls[i],kAudioObjectPropertyClass,a.mScope,&cls,sizeof cls) ||
++            cls != kAudioVolumeControlClassID ||
++            !property(controls[i],kAudioControlPropertyScope,a.mScope,&scope,sizeof scope) ||
++            scope != kAudioObjectPropertyScopeOutput) continue;
++        AudioObjectPropertyAddress value = {kAudioLevelControlPropertyScalarValue,a.mScope,0};
++        if (!AudioObjectIsPropertySettable(controls[i],&value,&writable) && writable) return true;
++    }
++    return false;
++}
++int main(void)
++{
++    const AudioObjectID sys = kAudioObjectSystemObject;
++    const UInt32 global = kAudioObjectPropertyScopeGlobal;
++    AudioObjectPropertyAddress lookup = {kAudioHardwarePropertyTranslateUIDToDevice,global,0};
++    CFStringRef uid = CFSTR("Tb321fuSpeakersUID");
++    AudioObjectID device = kAudioObjectUnknown, selected = kAudioObjectUnknown;
++    UInt32 n = sizeof device, alive = 0;
++    if (AudioObjectGetPropertyData(sys,&lookup,sizeof uid,&uid,&n,&device) || n != sizeof device || !device)
++        return 1;
++    if (!property(device,kAudioDevicePropertyDeviceIsAlive,global,&alive,sizeof alive) || !alive) return 2;
++    bool out=streams(device,kAudioObjectPropertyScopeOutput);
++    bool in=streams(device,kAudioObjectPropertyScopeInput);
++    bool vol=adjustable(device);
++    bool active=property(sys,kAudioHardwarePropertyDefaultOutputDevice,global,&selected,sizeof selected) && device==selected;
++    printf("BOE audio: output %u input %u volume %u selected %u\n",out,in,vol,active);
++    return (out?0:4) | (in?0:8) | (vol?0:16) | (active?0:32);
++}
+diff --git a/boe/io/boe-rotate.js b/boe/io/boe-rotate.js
+new file mode 100644
+index 0000000..ce4dcd2
+--- /dev/null
++++ b/boe/io/boe-rotate.js
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// From PolCPP apps/turn-screen. Only use macOS display rotation, leaving the
++// HID descriptor and the panel coordinate space intact.
++function run(argv) {
++    if (argv.length !== 1 || ["0","90","180","270","toggle","read"].indexOf(argv[0]) < 0) {
++        throw new Error("Expected a display angle or toggle");
++    }
++    ObjC.import("Foundation");
++    if (!$.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/MonitorPanel.framework").load)
++        throw new Error("MonitorPanel unavailable");
++    function panel() {
++        const list = $.NSClassFromString("MPDisplayMgr").alloc.init.displays;
++        if (Number(list.count) !== 1) throw new Error("Expected one panel");
++        return list.objectAtIndex(0);
++    }
++    function angle() {
++        const n = Number(panel().orientation);
++        if ([0,90,180,270].indexOf(n) < 0) throw new Error("Unexpected display orientation");
++        return n;
++    }
++    const before = angle();
++    if (argv[0] === "read") return before;
++    const goal = argv[0] === "toggle" ? (before === 0 ? 90 : 0) : Number(argv[0]);
++    if (before === goal) return before;
++    panel().setOrientation(goal);
++    for (let i=0; i<12; i++) {
++        delay(0.25);
++        if (angle() === goal) return goal;
++    }
++    throw new Error("No rotation acknowledgement");
++}
+diff --git a/boe/io/keyboard.c b/boe/io/keyboard.c
+new file mode 100644
+index 0000000..e91b9e4
+--- /dev/null
++++ b/boe/io/keyboard.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: BOE 26C5035r desktop helper. The system AccessibilitySettingsExtension
++// both saves the preference and asks UniversalAccessCore to start its processes.
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static int logged_in(void) {
++    struct stat st;
++    return getuid() == 501 && geteuid() == 501 && !stat("/dev/console", &st) && st.st_uid == 501;
++}
++typedef bool (*ReadSetting)(void);
++typedef void (*ShowKeyboard)(bool, bool, bool, bool);
++typedef void (*UpdateProcesses)(bool, bool);
++int main(int argc, char **argv) {
++    if (argc != 2 || (strcmp(argv[1],"--show") && strcmp(argv[1],"--status"))) return 64;
++    if (!logged_in()) return 65;
++    void *framework = dlopen("/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/Versions/A/UniversalAccessCore", RTLD_NOW | RTLD_LOCAL);
++    if (!framework) return 66;
++    ReadSetting enabled = (ReadSetting)dlsym(framework, "UAVirtualKeyboardIsEnabled");
++    if (!enabled) return 67;
++    if (!strcmp(argv[1],"--status")) return enabled() ? 0 : 1;
++    ReadSetting dwell = (ReadSetting)dlsym(framework, "UADwellIsEnabled");
++    ShowKeyboard show = (ShowKeyboard)dlsym(framework, "UAVirtualKeyboardSetEnabledFromAccessibility");
++    UpdateProcesses update = (UpdateProcesses)dlsym(framework, "UAVirtualKeyboardStartStopProcessesAsNeeded");
++    if (!dwell || !show || !update) return 67;
++    if (!logged_in()) return 65;
++    if (!enabled()) show(true, dwell(), false, false);
++    // The preference can already be true after a previous boot with no panel.
++    if (!logged_in()) return 65;
++    update(true, true);
++    for (int i=0; i<15; ++i) {
++        if (enabled()) return 0;
++        usleep(100000);
++    }
++    return 68;
++}
+diff --git a/boe/io/pad-app.m b/boe/io/pad-app.m
+new file mode 100644
+index 0000000..511f45d
+--- /dev/null
++++ b/boe/io/pad-app.m
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Continuation of the local PolCPP pointer actions and engine. Opt-in only.
++#include "pad-fields.h"
++static IOHIDDeviceRef active;
++static PadState state;
++static unsigned generation;
++static bool pending;
++static NSStatusItem *item;
++static NSMenuItem *info;
++typedef struct { IOHIDElementRef e; FieldKind kind; unsigned slot; double span; } Field;
++static Field fields[4*kFingers+2];
++static unsigned fieldCount;
++static void status(NSString *str) { info.title=str; item.button.toolTip=str; }
++static void reset(void) {
++    ++generation;
++    pending=false;
++    if (gHeld>=0) doButton(gHeld,false);
++    scrollEnd(&gEngine,now(),false);
++    coastStop(&gEngine);
++    gEngine=(Engine){.act={doMove,doButton,doScroll,NULL},.set={1,1,true,false}};
++    state=(PadState){0};
++    fieldCount=0;
++    gReports=0;
++    pace();
++}
++static void process(const Contact *f,int n,int buttons) {
++    if (!gReports++) status(@"已收到触控板输入");
++    if (!gEngine.count && gHeld<0) whereIsPointer();
++    engineReport(&gEngine,f,n,buttons,now());
++    pace();
++}
++// Known A1916 fallback only. Check the report number before reading any bytes.
++static void rawPad(void *c, IOReturn r, void *sender, IOHIDReportType t, uint32_t number, uint8_t *data, CFIndex len) {
++    if (!active || c!=(void *)active || r!=kIOReturnSuccess || t!=kIOHIDReportTypeInput || number!=6 || !data) return;
++    Contact f[4]; int b;
++    if (decodeA1916(data,len,f,&b)) process(f,4,b);
++}
++static void deliver(void) {
++    if (!pending || !active) return;
++    pending=false;
++    Contact f[kFingers];
++    padContacts(&state,f);
++    process(f,kFingers,state.buttons);
++}
++static void fieldChanged(void *c,IOReturn r,void *sender,IOHIDValueRef value) {
++    if (!active || c!=(void *)active || r || !value) return;
++    IOHIDElementRef el=IOHIDValueGetElement(value);
++    for (unsigned i=0;i<fieldCount;i++) {
++        Field *f=fields+i;
++        if (f->e!=el) continue;
++        long v=IOHIDValueGetIntegerValue(value);
++        if (f->kind==Tip && state.slot[f->slot].tip && !v && pending) deliver();
++        if (!padUpdate(&state,f->slot,f->kind,v,IOHIDElementGetLogicalMin(el),IOHIDElementGetLogicalMax(el),f->span)) return;
++        if (!pending) {
++            pending=true;
++            unsigned gen=generation;
++            dispatch_async(dispatch_get_main_queue(), ^{if(gen==generation)deliver();});
++        }
++        return;
++    }
++}
++static double axisSpan(IOHIDElementRef e,FieldKind k) {
++    uint32_t unit=IOHIDElementGetUnit(e);
++    int exp=(int)(IOHIDElementGetUnitExponent(e)&15);
++    if(exp>=8) exp-=16;
++    double span=((double)IOHIDElementGetPhysicalMax(e)-IOHIDElementGetPhysicalMin(e))*pow(10.0,exp);
++    if (unit==0x13) span*=2.54;
++    if ((unit==0x11 || unit==0x13) && span>=1 && span<=40) return span;
++    return k==Xpos ? 11.0:5.5;
++}
++static bool matchPad(IOHIDDeviceRef d) {
++    NSArray *elements=CFBridgingRelease(IOHIDDeviceCopyMatchingElements(d,NULL,kIOHIDOptionsTypeNone));
++    IOHIDElementRef slots[kFingers]={0};
++    unsigned nf=0, mask[kFingers]={0};
++    NSMutableArray *matches=[NSMutableArray array];
++    for(id obj in elements) {
++        IOHIDElementRef e=(__bridge IOHIDElementRef)obj;
++        IOHIDElementType type=IOHIDElementGetType(e);
++        if(type<kIOHIDElementTypeInput_Misc || type>kIOHIDElementTypeInput_ScanCodes) continue;
++        IOHIDElementRef finger=NULL;
++        bool pad=false;
++        unsigned depth=0;
++        for(IOHIDElementRef p=IOHIDElementGetParent(e);p && depth++<20;p=IOHIDElementGetParent(p)) {
++            if(IOHIDElementGetUsagePage(p)!=13) continue;
++            if(IOHIDElementGetUsage(p)==0x22) finger=p;
++            if(IOHIDElementGetUsage(p)==5) { pad=true; break; }
++        }
++        FieldKind k=padField(IOHIDElementGetUsagePage(e),IOHIDElementGetUsage(e),IOHIDElementIsRelative(e),pad);
++        if(k==Ignore) continue;
++        unsigned n=0;
++        if(k!=Left && k!=Right && finger) {
++            while(n<nf && slots[n]!=finger) n++;
++            if (n==kFingers) return false;
++            if(n==nf) slots[nf++]=finger;
++        }
++        if(fieldCount>=sizeof(fields)/sizeof(fields[0]) || mask[n]&(1u<<k)) return false;
++        mask[n]|=1u<<k;
++        if (k==Confidence) state.hasConfidence[n]=true;
++        fields[fieldCount++]=(Field){e,k,n,axisSpan(e,k)};
++        [matches addObject:@{@kIOHIDElementCookieKey:@(IOHIDElementGetCookie(e))}];
++    }
++    const unsigned required=(1u<<Tip)|(1u<<Xpos)|(1u<<Ypos);
++    if((mask[0]&required)!=required)return false;
++    IOHIDDeviceSetInputValueMatchingMultiple(d,(__bridge CFArrayRef)matches);
++    IOHIDDeviceRegisterInputValueCallback(d,fieldChanged,(void *)d);
++    return true;
++}
++static void onAdd(void *c,IOReturn r,void *sender,IOHIDDeviceRef d) {
++    if(r || !d || active) return;
++    NSString *bus=(__bridge NSString *)IOHIDDeviceGetProperty(d,CFSTR(kIOHIDTransportKey));
++    if(![bus isKindOfClass:[NSString class]] || ![bus hasPrefix:@"Bluetooth"]) return;
++    NSNumber *vendor=(__bridge NSNumber *)IOHIDDeviceGetProperty(d,CFSTR(kIOHIDVendorIDKey));
++    NSNumber *product=(__bridge NSNumber *)IOHIDDeviceGetProperty(d,CFSTR(kIOHIDProductIDKey));
++    reset();
++    if(vendor.unsignedIntValue==0x21ce && product.unsignedIntValue==0xb907) {
++        static uint8_t buffer[64];
++        IOHIDDeviceRegisterInputReportCallback(d,buffer,sizeof buffer,rawPad,(void *)d);
++        status(@"已识别 A1916，等待触控");
++    } else if (matchPad(d)) status(@"已识别标准触控板，等待触控");
++    else {status(@"触控板格式暂不支持"); return;}
++    active=d;
++}
++static void onRemove(void *c,IOReturn r,void *sender,IOHIDDeviceRef d) {
++    if (d!=active) return;
++    active=NULL;
++    reset();
++    status(@"等待蓝牙触控板");
++}
++int main(void) {
++    @autoreleasepool {
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++        bool see=IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)==kIOHIDAccessTypeGranted;
++        bool act=CGPreflightPostEventAccess();
++        if (!see || !act) {
++            NSAlert *a=[NSAlert new];
++            a.messageText=@"蓝牙触控板需要你的许可";
++            a.informativeText=@"仅把蓝牙触控板动作转换为指针、点按及滚动。请在系统设置的隐私与安全性中允许输入监控和辅助功能，然后重新打开本工具。";
++            [a addButtonWithTitle:@"请求权限"];
++            [a addButtonWithTitle:@"取消"];
++            if([a runModal]==NSAlertFirstButtonReturn) {
++                if (!see) IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
++                if (!act) CGRequestPostEventAccess();
++            }
++            return 0;
++        }
++        item=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
++        item.button.title=@"触控板";
++        NSMenu *menu=[[NSMenu alloc] initWithTitle:@"蓝牙触控板"];
++        info=[menu addItemWithTitle:@"等待蓝牙触控板" action:NULL keyEquivalent:@""];
++        [menu addItemWithTitle:@"退出触控板助手" action:@selector(terminate:) keyEquivalent:@"q"];
++        item.menu=menu;
++        gSource=CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
++        if(!gSource) return 1;
++        CGEventSourceSetLocalEventsSuppressionInterval(gSource,0);
++        gTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
++        dispatch_source_set_event_handler(gTimer, ^{engineTick(&gEngine,now());pace();});
++        dispatch_source_set_timer(gTimer,DISPATCH_TIME_NOW,250*NSEC_PER_MSEC,50*NSEC_PER_MSEC);
++        dispatch_resume(gTimer);
++        IOHIDManagerRef m=IOHIDManagerCreate(NULL,kIOHIDOptionsTypeNone);
++        if(!m) return 1;
++        NSArray *wanted=@[@{@kIOHIDDeviceUsagePageKey:@13,@kIOHIDDeviceUsageKey:@5},
++                          @{@kIOHIDVendorIDKey:@0x21ce,@kIOHIDProductIDKey:@0xb907}];
++        IOHIDManagerSetDeviceMatchingMultiple(m,(__bridge CFArrayRef)wanted);
++        IOHIDManagerRegisterDeviceMatchingCallback(m,onAdd,NULL);
++        IOHIDManagerRegisterDeviceRemovalCallback(m,onRemove,NULL);
++        IOHIDManagerScheduleWithRunLoop(m,CFRunLoopGetMain(),kCFRunLoopCommonModes);
++        if(IOHIDManagerOpen(m,kIOHIDOptionsTypeNone)) status(@"无法打开，请检查输入监控权限");
++        [NSApp run];
++    }
++    return 0;
++}
+diff --git a/boe/io/pad-fields.h b/boe/io/pad-fields.h
+new file mode 100644
+index 0000000..b5febe9
+--- /dev/null
++++ b/boe/io/pad-fields.h
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Only absolute coordinates in the Digitizer/Touch Pad collection are eligible.
++typedef enum { Ignore, Tip, Confidence, Xpos, Ypos, Left, Right } FieldKind;
++static FieldKind padField(unsigned page,unsigned usage,bool relative,bool inside) {
++    if (!inside || relative) return Ignore;
++    if (page==13 && usage==0x42) return Tip;
++    if (page==13 && usage==0x47) return Confidence;
++    if (page==1 && usage==0x30) return Xpos;
++    if (page==1 && usage==0x31) return Ypos;
++    if (page==9 && usage==1) return Left;
++    if (page==9 && usage==2) return Right;
++    return Ignore;
++}
++typedef struct { double x,y; bool xSet,ySet,tip,confidence; } PadSlot;
++typedef struct {
++    PadSlot slot[kFingers];
++    bool hasConfidence[kFingers];
++    int buttons;
++} PadState;
++static bool padUpdate(PadState *state,unsigned n,FieldKind kind,long value,long low,long high,double span) {
++    if (!state || n>=kFingers || kind==Ignore || value<low || value>high) return false;
++    PadSlot *s=state->slot+n;
++    if (kind==Xpos || kind==Ypos) {
++        if (high<=low || !(span>=1 && span<=40))return false;
++        const double at=((double)value-low)*span/((double)high-low);
++        if (kind==Xpos) {s->x=at;s->xSet=true;} else {s->y=at;s->ySet=true;}
++    } else if (kind==Tip) s->tip=!!value;
++    else if (kind==Confidence) s->confidence=!!value;
++    else if (kind==Left || kind==Right) {
++        int bit=kind==Left ? 1:2;
++        state->buttons=value ? state->buttons|bit : state->buttons&~bit;
++    } else return false;
++    return true;
++}
++static void padContacts(const PadState *state,Contact *out) {
++    for (int i=0;i<kFingers;i++){
++        const PadSlot *s=state->slot+i;
++        out[i]=(Contact){s->tip && s->xSet && s->ySet && (!state->hasConfidence[i] || s->confidence), i,s->x,s->y};
++    }
++}
+diff --git a/boe/io/test-duplex.py b/boe/io/test-duplex.py
+new file mode 100755
+index 0000000..32f3ab5
+--- /dev/null
++++ b/boe/io/test-duplex.py
+@@ -0,0 +1,124 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Run the actual HAL callback and kernel timeout code with generated buffers. No recording.
++from pathlib import Path
++import os,subprocess as sp
++a,d=(Path(os.environ[k]) for k in ('A','D'))
++source=(a/'speaker.c').read_text()
++driver=(d/'package/audio/Tb710fuAudio.cpp').read_text()
++service=(d/'package/audio/Tb710fuAudioService.cpp').read_text()
++def cut(s,start,end):
++    i=s.index(start)
++    return s[i:s.index(end,i)]
++assert 'if (mask & 2u) inputUntilUs = on ? nowUs() + 350000ULL : 0;' in service
++assert 'if (!(streamMask & 2u)) return;' in driver
++assert 'o->capDb = 18;' in driver
++assert 'o->enableCapture = 1;' in driver
++assert 'callScalar1(kTb710fuAudioStart, 2)' not in cut(source,'static OSStatus StartIO','static OSStatus StopIO')
++assert 'callScalar1(kTb710fuAudioStop, 3)' in cut(source,'static OSStatus StopIO','static OSStatus GetZeroTimeStamp')
++pre=r'''
++#include <stdio.h>
++#include <math.h>
++#include <stdint.h>
++#include <assert.h>
++#include <string.h>
++#include "Tb710fuAudioAbi.h"
++typedef float Float32;
++typedef double Float64;
++typedef uint32_t UInt32,AudioObjectID;
++typedef int OSStatus,AudioServerPlugInDriverRef,AudioServerPlugInIOCycleInfo;
++enum {kAudioHardwareNoError=0,kAudioServerPlugInIOOperationReadInput=1,kAudioServerPlugInIOOperationWriteMix=2};
++static uint64_t now=10;
++static unsigned plays,starts,stops,fetches,refuse,noMic;
++static uint64_t mach_absolute_time(void){return now;}
++static Tb710fuAudioSharedHeader hdr,*gShared=&hdr;
++static int16_t ring[TB710FU_AUDIO_SHARED_BYTES];
++static uint8_t *gChunksBase=(uint8_t*)ring;
++static Float32 gMicScaleRT=0.85f;
++static int callScalar1(uint32_t op,uint64_t arg) {
++    switch(op) {
++    case kTb710fuAudioStart: assert(arg==2);starts++;return !noMic;
++    case kTb710fuAudioStop: assert(arg==2);stops++;return 1;
++    case kTb710fuAudioFetchCapture: assert(arg==hdr.fetched%TB710FU_AUDIO_CHUNKS);fetches++;
++        if(refuse)return 0;
++        hdr.fetched++; return 1;
++    case kTb710fuAudioCommitPlayback: assert(arg==plays%TB710FU_AUDIO_CHUNKS);plays++;return 1;
++    default:assert(0);return 0;
++    }
++}
++'''
++test=r'''
++static float buf[2*kChunkFrames*2];
++static void op(int type,int n){assert(DoIOOperation(0,2,type==1?6:3,0,type,n,NULL,buf,NULL)==0);}
++int main(void) {
++    gHostTicksPerFrame=1000000.0/kSampleRate;
++    assert(kChunkFrames==480);
++    buf[0]=1.5f;buf[1]=-2.0f;
++    op(2,128);op(2,352);
++    assert(plays==1 && ring[0]==32767 && ring[1]==-32767 && !starts);
++    op(1,0);assert(!starts);
++    noMic=1; op(1,128);
++    assert(starts==1 && stops==1 && !gCapActive && buf[0]==0);
++    noMic=0;op(1,128);
++    assert(gCapActive && starts==2 && !fetches && !buf[0]);
++    for(int i=0;i<480;i++){
++        ring[TB710FU_AUDIO_SHARED_BYTES/2+2*i]=(i%8<4)?12500:-12500;
++        ring[TB710FU_AUDIO_SHARED_BYTES/2+2*i+1]=0;
++    }
++    hdr.captured=1; op(1,128);
++    unsigned left=0;
++    for(int i=0;i<128;i++) {
++        assert(isfinite(buf[2*i]) && fabsf(buf[2*i])<=0.951f && !buf[2*i+1]);
++        left+=buf[2*i]!=0;
++    }
++    assert(left && !fetches);
++    refuse=1; op(1,352);assert(fetches==1 && gCapFrames==480);
++    refuse=0;op(1,16);assert(fetches==2 && hdr.fetched==1 && gCapFrames==0 && buf[0]==0);
++    now+=105000;op(1,64);assert(starts==3 && stops==1);
++    now+=400000;op(2,480);assert(starts==3 && plays==2);
++    op(1,64);assert(starts==4 && stops==2 && !buf[0]);
++    puts("PASS actual HAL 48 kHz, stereo isolation, split periods, limiter, failed fetch, silent underrun, denied mic, no input from playback, renew/restart");
++}'''
++body=pre+cut(source,'#define kSampleRate','static AudioServerPlugInHostRef')+cut(source,'static Float64 gHostTicksPerFrame','/* What CoreAudio')+cut(source,'static OSStatus DoIOOperation','static OSStatus EndIOOperation')+test
++(a/'io-sim.c').write_text(body)
++options=['-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all','-Wall','-Wno-unused-variable','-Werror']
++sp.run(['clang','-std=c11',*options,'-I',d/'package/audio','io-sim.c','-lm','-o','io-sim'],cwd=a,check=True)
++sp.run([a/'io-sim'],check=True)
++pre2=r'''
++#include <cstdint>
++#include <cstdio>
++#include <cassert>
++unsigned streamMask=3,retired=0,micHwOk=0,micClockReady=0,init=0;
++uint64_t inputUntilUs=350000,micClockWaitUs=0;
++struct {unsigned captured=9,fetched=5;} header,*sharedHeader=&header;
++enum {Tb710fuGraphMicPrepare=15,Tb710fuGraphRunning=19};
++struct {int step=15; struct {unsigned open_capture=1;} config; bool waiting=false;} graph;
++struct {unsigned enableCapture=1;} options;
++void tb710fu_graph_retire_reads(void *){retired++;}
++uint64_t nowUs(){return 300;}
++void initMicHardware(){init++;}
++void tick(uint64_t now) {
++'''
++body2=pre2+cut(driver,'    if ((streamMask & 2u) && now >= inputUntilUs)','    native_tb710fu_audio_stats[1]')+r'''
++}
++bool pending(uint64_t tickNow) {
++    bool holdForMicHw=false;
++    const unsigned micHwInitDone=0;
++'''+cut(driver,'            if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare','            if (!holdForMicHw)\n')+r'''
++    return holdForMicHw;
++}
++int main(){
++    tick(349999);assert(streamMask==3 && header.fetched==5);
++    tick(350000);tick(700000);
++    assert(streamMask==1 && retired==1 && header.fetched==9);
++    assert(pending(1));assert(pending(2000000));
++    assert(!pending(2000001) && !init && graph.step==19 && !options.enableCapture);
++    options.enableCapture=1;graph.step=15;micClockReady=7;micHwOk=1;
++    assert(!pending(3000000) && init==1 && graph.step==15 && options.enableCapture);
++    micHwOk=0;assert(!pending(3000001) && init==2 && graph.step==19 && !options.enableCapture);
++    puts("PASS kernel mic lease, discard stale buffers, clock timeout, correct clock path, hardware refusal, retain already-started playback");
++}'''
++(a/'io-expire.cpp').write_text(body2)
++sp.run(['clang++','-std=c++20',*options,'io-expire.cpp','-o','io-expire'],cwd=a,check=True)
++sp.run([a/'io-expire'],check=True)
++
+diff --git a/boe/io/test-keyboard.c b/boe/io/test-keyboard.c
+new file mode 100644
+index 0000000..9b03889
+--- /dev/null
++++ b/boe/io/test-keyboard.c
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: BOE keyboard.c. No UI, credentials or system preference calls.
++#include <assert.h>
++#include <stdio.h>
++#include <dlfcn.h>
++#include <stdbool.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static bool value, dwell_value, missing, ignore;
++static unsigned saves, updates, reads, owner=501, uid=501, effective=501, owner_change;
++static int probe(const char *path, struct stat *st) {
++    assert(!strcmp(path,"/dev/console"));
++    st->st_uid=++reads==owner_change ? 0 : owner;
++    return 0;
++}
++static bool read_value(void) {return value;}
++static bool read_dwell(void) {return dwell_value;}
++static void enable(bool show, bool dwell, bool a, bool b) {
++    assert(show && dwell==dwell_value && !a && !b);
++    if (!ignore) value=true;
++    saves++;
++}
++static void synchronize(bool a, bool b) {assert(a && b);updates++;}
++static void *lookup(void *handle,const char *name) {
++    assert(handle);
++    if (!strcmp(name,"UAVirtualKeyboardIsEnabled")) return (void *)read_value;
++    if (!strcmp(name,"UADwellIsEnabled")) return (void *)read_dwell;
++    if (!strcmp(name,"UAVirtualKeyboardSetEnabledFromAccessibility")) return (void *)enable;
++    if (!strcmp(name,"UAVirtualKeyboardStartStopProcessesAsNeeded")) return missing?NULL:(void *)synchronize;
++    return NULL;
++}
++#define getuid() uid
++#define geteuid() effective
++#define stat(a,b) probe(a,b)
++#define dlopen(a,b) ((void *)&reads)
++#define dlsym lookup
++#define usleep(a) ((void)0)
++#define main run_helper
++#include "keyboard.c"
++#undef main
++
++int main(void) {
++    char *show[]={"test","--show"}, *state[]={"test","--status"};
++    assert(run_helper(1,show)==64 && run_helper(2,state)==1);
++    uid=0; assert(run_helper(2,show)==65); uid=501;
++    effective=0; assert(run_helper(2,show)==65); effective=501;
++    owner=0; assert(run_helper(2,show)==65); owner=501;
++    missing=true; assert(run_helper(2,show)==67); missing=false;
++    reads=0; owner_change=2; assert(run_helper(2,show)==65); owner_change=0;
++    assert(!value && !saves && !updates);
++    assert(run_helper(2,show)==0 && value && updates==1 && saves==1);
++    assert(run_helper(2,state)==0 && updates==1 && saves==1);
++    assert(run_helper(2,show)==0 && updates==2 && saves==1);
++    value=false; dwell_value=true;
++    assert(run_helper(2,show)==0 && updates==3 && saves==2);
++    ignore=true;value=false;assert(run_helper(2,show)==68 && updates==4 && saves==3);
++    printf("PASS console/UID gates, session change, required symbols, no writes on status, enabled retry, preserve dwell, failed readback\n");
++}
+diff --git a/boe/io/test-keys.py b/boe/io/test-keys.py
+new file mode 100755
+index 0000000..e721e09
+--- /dev/null
++++ b/boe/io/test-keys.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Host simulation of the exact driver's input loop. No connection to any tablet.
++import os,subprocess as sp
++from pathlib import Path
++a=Path(os.environ['A'])
++s=(Path(os.environ['D'])/'package/power/Tb321fuButtons.cpp').read_text()
++loop=s[s.index('void buttonsThread('):].split('\n}  // namespace',1)[0]
++assert 'if (down) assert_wait_timeout((event_t)&gEvents, THREAD_UNINT, 40, NSEC_PER_MSEC);' in s
++assert 'kShortestPower = 420' in s
++src=r"""
++#include <vector>
++#include <cstdio>
++#include <cassert>
++#include <cstdint>
++using wait_result_t = int;
++uint32_t gEvents=0,gWoke=0,gProven=0,gAsked=0,native_buttons_stats[4]={0,41};
++constexpr unsigned kReportPower=2,kShortestPower=420;
++bool off; int awake, transitions; unsigned cursor;
++uint64_t clockMs;
++std::vector<unsigned> trace,sent;
++bool setup(){return true;}
++int current_thread(){return 0;}
++void thread_set_thread_name(int,const char*){}
++void tb321fu_bl_set_sleep(bool state){transitions += (off!=state);off=state;}
++bool tb321fu_bl_screen_off(){return off;}
++void userActive(){awake++;}
++void show(uint32_t mask){sent.push_back(mask);native_buttons_stats[3]=mask;}
++void IOSleep(unsigned ms){clockMs+=ms;}
++uint64_t mach_absolute_time(){return clockMs*1000000;}
++void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n){*n=t;}
++uint32_t readPressed(){return trace.at(cursor);}
++void waitForEvent(uint32_t &, bool down){
++    assert(down==!!trace.at(cursor));
++    if (++cursor==trace.size()) throw 1;
++    clockMs+=40;
++}
++"""+loop+r"""
++int main(){
++  auto run=[](bool asleep,unsigned woke,std::vector<unsigned> seq,std::vector<unsigned> expected,
++                 int wakes,bool endOff,int changes) {
++      off=asleep; gWoke=woke; sent.clear(); trace=seq;cursor=clockMs=awake=transitions=0;
++      try{buttonsThread(nullptr,0);}catch(int){}
++      assert(awake==wakes && sent==expected && off==endOff && transitions==changes && !native_buttons_stats[3]);
++  };
++  run(false,0,{2,0},{},0,true,1);
++  run(false,0,{2,2,0,0,2,0},{},1,false,2);
++  run(true,0,{2,2,0},{},1,false,1);
++  run(true,1,{2,0},{},1,false,1);
++  run(true,0,{2,6,4,0},{4,0},1,false,1);
++  run(false,0,{4,0,8,0},{4,0,8,0},0,false,0);
++  run(false,0,{2,6,2,0},{4,0},0,false,0);
++  run(false,0,{12,8,0},{12,8,0},0,false,0);
++  std::vector<unsigned> held(26,2);held.push_back(0);
++  run(false,0,held,{2,0},0,false,0);
++  for (int n=1;n<=19;n++) {
++      std::vector<unsigned> press(n,2);press.push_back(0);
++      run(false,0,press,{},0,true,1);
++      run(true,0,press,{},1,false,1);
++  }
++  puts("PASS actual button loop: tap, repeat, wake, wake plus volume, chord, hold, 38 duration cases");
++}"""
++(a/'keys-test.cpp').write_text(src)
++sp.run(['clang++','-std=c++20','-O2','-fsanitize=address,undefined','-fno-sanitize-recover=all','keys-test.cpp','-o','keys-test'],cwd=a,check=True)
++sp.run([a/'keys-test'],cwd=a,check=True)
+diff --git a/boe/io/test-pad.c b/boe/io/test-pad.c
+new file mode 100644
+index 0000000..6f72fa3
+--- /dev/null
++++ b/boe/io/test-pad.c
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <assert.h>
++#include "engine.h"
++#include "pad-fields.h"
++int main(void) {
++    PadState s={0};
++    Contact f[kFingers];
++    assert(padField(13,0x42,false,true)==Tip);
++    assert(padField(13,0x47,false,true)==Confidence);
++    assert(padField(1,0x30,false,true)==Xpos && padField(1,0x31,false,true)==Ypos);
++    assert(padField(1,0x30,true,true)==Ignore && padField(1,0x31,false,false)==Ignore);
++    for(unsigned i=0;i<256;i++)assert(padField(7,i,false,true)==Ignore);
++    assert(!padUpdate(&s,8,Tip,1,0,1,1) && !padUpdate(&s,0,Tip,-1,0,1,1));
++    assert(!padUpdate(&s,1,Xpos,1,1,1,1) && !padUpdate(&s,0,Xpos,7,0,100,50));
++    for(unsigned i=0;i<2;i++) {
++        assert(padUpdate(&s,i,Tip,1,0,1,1));
++        assert(padUpdate(&s,i,Xpos,1000,0,2000,10));
++        padContacts(&s,f);assert(!f[i].tip);
++        assert(padUpdate(&s,i,Ypos,25,-50,50,4));
++        padContacts(&s,f);assert(f[i].tip && f[i].x==5 && f[i].y==3 && f[i].id==(int)i);
++    }
++    s.hasConfidence[0]=true;
++    padContacts(&s,f);assert(!f[0].tip && f[1].tip);
++    assert(padUpdate(&s,0,Confidence,1,0,1,1));
++    padContacts(&s,f);assert(f[0].tip);
++    for(unsigned i=1;i<3;i++) {
++        assert(padUpdate(&s,0,padField(9,i,false,true),1,0,1,1) && s.buttons==(int)i);
++        assert(padUpdate(&s,0,padField(9,i,false,true),0,0,1,1) && !s.buttons);
++    }
++    puts("PASS synthetic touch-pad fields, contact validity, button up/down, exclude keys and relative mouse axes");
++}
+diff --git a/boe/io/test-rotation.cjs b/boe/io/test-rotation.cjs
+new file mode 100644
+index 0000000..bde8397
+--- /dev/null
++++ b/boe/io/test-rotation.cjs
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// No display is changed. Run the JXA logic with a stubbed MonitorPanel.
++const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict")
++let state=0,count=1,locked=false,requests=0,load=true,ticks=0
++const panel={get orientation(){return state},setOrientation(n){requests++; if(!locked)state=n}}
++const env={ObjC:{import(x){assert.equal(x,"Foundation")}},delay(){ticks++},
++    $:{NSBundle:{bundleWithPath(p){assert.ok(p.endsWith("/MonitorPanel.framework"));return {load}}},
++       NSClassFromString(n){
++        assert.equal(n,"MPDisplayMgr")
++        return {alloc:{init:{displays:{count,objectAtIndex(i){assert.equal(i,0);return panel}}}}}
++    }}}
++vm.runInNewContext(fs.readFileSync(__dirname+"/boe-rotate.js","utf8"),env)
++assert.equal(env.run(["90"]),90)
++assert.equal(env.run(["90"]),90)
++assert.equal(requests,1)
++assert.equal(env.run(["toggle"]),0)
++assert.equal(env.run(["toggle"]),90)
++assert.equal(env.run(["read"]),90)
++assert.equal(requests,3)
++for(const a of [0,90,180,270])assert.equal(env.run([String(a)]),a)
++const before=requests
++count=2
++assert.throws(()=>env.run(["90"]))
++count=0
++assert.throws(()=>env.run(["90"]))
++count=1
++assert.throws(()=>env.run(["45"]))
++load=false
++assert.throws(()=>env.run(["90"]))
++load=true
++assert.equal(requests,before)
++locked=true
++ticks=0
++assert.throws(()=>env.run(["90"]))
++assert.equal(ticks,12)
++assert.equal(requests,before+1)
++console.log("PASS mock rotation, read-back, idempotence, toggle, timeout and external display guard")
+diff --git a/boe/io/test-volume.py b/boe/io/test-volume.py
+new file mode 100755
+index 0000000..9f747d1
+--- /dev/null
++++ b/boe/io/test-volume.py
+@@ -0,0 +1,79 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Exercise the actual mute, volume, format conversions and host notifications with a mock IOKit sink.
++import os,subprocess as sp
++from pathlib import Path
++a=Path(os.environ['A'])
++src=(a/'speaker.c').read_text()
++def cut(start,end):
++    i=src.index(start)
++    return src[i:src.index(end,i)]
++support=r'''
++#include <stdint.h>
++#include <stdbool.h>
++#include <pthread.h>
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++#include "Tb710fuAudioAbi.h"
++typedef float Float32;
++typedef uint32_t UInt32,AudioObjectID,OSStatus;
++typedef struct {uint32_t mSelector,scope,element;} AudioObjectPropertyAddress;
++enum {kObjVolume=4,kObjMute=5,kObjInVolume=7,kObjInDataSource=8,
++      kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain,
++      kAudioHardwareNoError=0,kAudioHardwareIllegalOperationError=10,kAudioHardwareUnknownPropertyError,
++      kAudioHardwareUnspecifiedError,kAudioHardwareUnsupportedOperationError,kAudioBooleanControlPropertyValue,
++      kAudioLevelControlPropertyScalarValue,kAudioLevelControlPropertyDecibelValue,kAudioSelectorControlPropertyCurrentItem,
++      kInDataSourceID};
++typedef struct Host *AudioServerPlugInHostRef;
++struct Host {int (*PropertiesChanged)(AudioServerPlugInHostRef,AudioObjectID,UInt32,AudioObjectPropertyAddress*);};
++static pthread_mutex_t gLock=PTHREAD_MUTEX_INITIALIZER;
++static int saves,notices,fail,gShared=1,sends;
++static int db=-96,mute=1;
++static int callScalar1(unsigned sel,uint64_t arg){
++    sends++;
++    if(sel==kTb710fuAudioSetVolume){if(fail)return 0;db=(int64_t)arg;assert(db>=-96 && db<=0);return 1;}
++    assert(sel==kTb710fuAudioSetMute);mute=arg;return 1;
++}
++static int saveOutputState(void){saves++;return 100;}
++static int notify(AudioServerPlugInHostRef h,AudioObjectID id,UInt32 count,AudioObjectPropertyAddress* addr){
++    assert(!pthread_mutex_trylock(&gLock));pthread_mutex_unlock(&gLock);
++    assert(count==(id==kObjMute?1:2));
++    assert(addr[0].mSelector==(id==kObjMute?kAudioBooleanControlPropertyValue:kAudioLevelControlPropertyScalarValue));
++    notices++;return 0;
++}
++static struct Host host={notify};
++static AudioServerPlugInHostRef gHost=&host;
++static Float32 gMicScaleRT=0.85f,gInVolumeScalar=0.85f,gVolumeScalar=0.0f;
++static UInt32 gMuted=1;
++'''
++s=support+cut('static Float32 scalarToDb','#define kOutputStateKey')+cut('static int applyOutputStateLocked','/* ---- COM')
++s+=cut('static void controlChanged','static OSStatus SetPropertyData')
++s+='\nstatic OSStatus change(AudioObjectID obj,AudioObjectPropertyAddress *addr,UInt32 inSize,const void *inData){\n'
++s+=cut('    if ((obj == kObjVolume || obj == kObjInVolume) && inSize','static OSStatus StartIO')
++s+=r'''
++int main(void){
++    AudioObjectPropertyAddress vol={kAudioLevelControlPropertyScalarValue,0,0};
++    AudioObjectPropertyAddress dec={kAudioLevelControlPropertyDecibelValue,0,0};
++    AudioObjectPropertyAddress mut={kAudioBooleanControlPropertyValue,0,0};
++    float x=.2;UInt32 m=0;
++    assert(!change(kObjVolume,&vol,4,&x) && mute==1);
++    assert(!change(kObjMute,&mut,4,&m) && mute==0 && db<0);
++    int low=db;
++    x=.7;assert(!change(kObjVolume,&vol,4,&x) && db>low && db<0);
++    x=.2;assert(!change(kObjVolume,&vol,4,&x) && db==low && !mute);
++    x=-80;assert(!change(kObjVolume,&dec,4,&x) && db==-80);
++    int count=sends;
++    x=.45;assert(!change(kObjInVolume,&vol,4,&x) && gMicScaleRT==x && sends==count);
++    x=NAN;assert(change(kObjVolume,&vol,4,&x)==kAudioHardwareIllegalOperationError && sends==count);
++    x=4;assert(!change(kObjVolume,&vol,4,&x) && db==0 && gVolumeScalar==1);
++    x=-1;assert(!change(kObjVolume,&vol,4,&x) && db==-96 && gVolumeScalar==0);
++    fail=1;x=.5;assert(change(kObjVolume,&vol,4,&x)==kAudioHardwareUnspecifiedError && mute && gMuted);
++    assert(notices>=9 && saves>=7);
++    puts("PASS volume +/- dB, clamp, mute guard, input independence, failing store, failing gain, listener re-entry");
++}
++'''
++(a/'volume.c').write_text(s)
++sp.run(['clang','-std=c11','-Wall','-Werror','-O1','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',Path(os.environ['D'])/'package/audio','volume.c','-lm','-pthread','-o','volume'],cwd=a,check=True)
++sp.run([a/'volume'],check=True)
++
+diff --git a/boe/session/desktop.sh b/boe/session/desktop.sh
+new file mode 100644
+index 0000000..dfa8381
+--- /dev/null
++++ b/boe/session/desktop.sh
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Run once after Finder. No loop forces rotation after manual changes.
++boe_screen() {
++    # The user owns the shortcut. If it already exists or the Desktop is
++    # protected, leave it alone and retain the command-line alternative.
++    boe_user /bin/sh -c '
++        dst="$HOME/Desktop/旋转屏幕.command"
++        [ -d "$HOME/Desktop" ] && [ ! -L "$HOME/Desktop" ] || exit 2
++        [ ! -L "$dst" ] && [ ! -e "$dst" ] || exit 3
++        umask 077
++        set -C
++        printf "%s\n" "#!/bin/sh" "exec /usr/bin/osascript -l JavaScript /private/var/ngpu/bin/boe-rotate.js toggle" >"$dst" && chmod 700 "$dst"
++    '
++    echo "BOE desktop: shortcut $?"
++    boe_user /bin/sh -c '
++        app=/private/var/ngpu/bin/BoeTouchpad.app
++        dst="$HOME/Desktop/蓝牙触控板.app"
++        [ -d "$HOME/Desktop" ] && [ ! -L "$HOME/Desktop" ] && [ -x "$app/Contents/MacOS/boe-touchpad" ] || exit 2
++        [ ! -L "$dst" ] && [ ! -e "$dst" ] || exit 3
++        ln -s "$app" "$dst"
++    '
++    echo "BOE desktop: touchpad $?"
++    for attempt in 1 2; do
++        if boe_user /usr/bin/osascript -l JavaScript /private/var/ngpu/bin/boe-rotate.js 90; then
++            echo "BOE desktop: rotation 90"
++            return 0
++        fi
++        sleep 2
++    done
++    echo "BOE desktop: rotation unavailable"
++    return 1
++}
+diff --git a/hal/Info.plist b/hal/Info.plist
+index 7d08eb1..054f494 100644
+--- a/hal/Info.plist
++++ b/hal/Info.plist
+@@ -29,7 +29,7 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>BNDL</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>1.0</string>
++	<string>1.1</string>
+ 	<key>CFBundleSignature</key>
+ 	<string>????</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+@@ -37,7 +37,7 @@
+ 		<string>MacOSX</string>
+ 	</array>
+ 	<key>CFBundleVersion</key>
+-	<string>1</string>
++	<string>2</string>
+ 	<key>CFPlugInFactories</key>
+ 	<dict>
+ 		<key>6F0C2A93-51D8-4B7E-9C36-A1E47D08B5F2</key>
+diff --git a/hal/Tb321fuAudioPlugIn.c b/hal/Tb321fuAudioPlugIn.c
+index 9d81882..abb2804 100644
+--- a/hal/Tb321fuAudioPlugIn.c
++++ b/hal/Tb321fuAudioPlugIn.c
+@@ -48,6 +48,7 @@ static UInt32 gIoUsers = 0;
+ /* There is no output state to migrate from older, volatile-only versions. */
+ static Float32 gVolumeScalar = 0.0f;
+ static Float32 gInVolumeScalar = 0.85f;
++static Float32 gMicScaleRT = 0.85f;
+ static UInt32 gMuted = 1;
+ static pthread_mutex_t gStorageLock = PTHREAD_MUTEX_INITIALIZER;
+ static Float64 gHostTicksPerFrame = 0.0;
+@@ -58,6 +59,7 @@ static uint32_t gStagingFrames = 0;
+ static UInt32 gCapChunk = 0;
+ static UInt32 gCapFrames = 0;
+ static int gCapActive = 0;
++static uint64_t gLastInput = 0, gRenewedInput = 0;
+ 
+ /* Real-time microphone DSP state (48 kHz stereo):
+  *   1. 2nd-order Butterworth HPF @ 100 Hz (removes residual DC, rumble, breath pops)
+@@ -247,7 +249,10 @@ static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt
+     *mute = 1;
+     if (!host || !host->CopyFromStorage) return;
+     OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
+-    if (!saved) return;
++    if (!saved) {
++        if (rc == kAudioHardwareNoError) { *volume = 0.18f; *mute = 0; }
++        return;
++    }
+     if (rc == kAudioHardwareNoError && CFGetTypeID(saved) == CFDictionaryGetTypeID()) {
+         CFTypeRef v = CFDictionaryGetValue(saved, CFSTR("volume"));
+         CFTypeRef m = CFDictionaryGetValue(saved, CFSTR("muted"));
+@@ -893,6 +898,19 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
+     }
+ }
+ 
++static void controlChanged(AudioObjectID object, int mute)
++{
++    AudioServerPlugInHostRef host = gHost;
++    if (!host || !host->PropertiesChanged) return;
++    AudioObjectPropertyAddress changed[2] = {
++        {mute ? kAudioBooleanControlPropertyValue : kAudioLevelControlPropertyScalarValue,
++            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
++        {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal,
++            kAudioObjectPropertyElementMain}
++    };
++    (void)host->PropertiesChanged(host, object, mute ? 1 : 2, changed);
++}
++
+ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid,
+                                 const AudioObjectPropertyAddress *addr, UInt32 qSize, const void *qData,
+                                 UInt32 inSize, const void *inData)
+@@ -930,7 +948,9 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
+             return kAudioHardwareUnknownPropertyError;
+         }
+         if (obj == kObjInVolume) {
++            __atomic_store(&gMicScaleRT, &gInVolumeScalar, __ATOMIC_RELEASE);
+             pthread_mutex_unlock(&gLock);
++            controlChanged(obj, 0);
+             return kAudioHardwareNoError;
+         }
+     } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) {
+@@ -947,8 +967,11 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
+     int applied = !gShared || applyOutputStateLocked();
+     if (!applied) gMuted = 1;
+     pthread_mutex_unlock(&gLock);
+-    OSStatus saved = saveOutputState();
+-    return applied ? saved : kAudioHardwareUnspecifiedError;
++    // A transient storage failure must not invalidate a live slider change.
++    (void)saveOutputState();
++    controlChanged(obj, obj == kObjMute);
++    if (!applied && obj != kObjMute) controlChanged(kObjMute, 1);
++    return applied ? kAudioHardwareNoError : kAudioHardwareUnspecifiedError;
+ }
+ 
+ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientId)
+@@ -1041,13 +1064,26 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
+     }
+ 
+     if (opId == kAudioServerPlugInIOOperationReadInput) {
+-        if (!gCapActive) {
++        // Renew the 350 ms kernel lease only on a real input callback.
++        // An output-only user never starts or renews the input side.
++        if (!frameCount) return kAudioHardwareNoError;
++        const uint64_t now = mach_absolute_time();
++        const uint64_t renew = (uint64_t)(gHostTicksPerFrame * kSampleRate * 0.10);
++        if (gCapActive && now - gLastInput >= 2 * renew) {
++            (void)callScalar1(kTb710fuAudioStop, 2);
++            gCapActive = 0;
++        }
++        if (!gCapActive || now - gRenewedInput >= renew) {
++            if (!gCapActive) { gCapFrames = 0; micDspReset(); }
+             gCapActive = callScalar1(kTb710fuAudioStart, 2);
+             if (!gCapActive) {
++                (void)callScalar1(kTb710fuAudioStop, 2);
+                 memset(mainBuf, 0, frameCount * kChannels * sizeof(Float32));
+                 return kAudioHardwareNoError;
+             }
++            gRenewedInput = now;
+         }
++        gLastInput = now;
+         Float32 *dst = (Float32 *)mainBuf;
+         UInt32 done = 0;
+         const uint8_t *capBase = gChunksBase + TB710FU_AUDIO_SHARED_BYTES;
+@@ -1069,7 +1105,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID obj, A
+             for (UInt32 i = 0; i < take * kChannels; ++i)
+                 dst[done * kChannels + i] = (Float32)src[i] / 32768.0f;
+ #else
+-            Float32 makeupGain = 2.4f * gInVolumeScalar;
++            Float32 inputScale;
++            __atomic_load(&gMicScaleRT, &inputScale, __ATOMIC_ACQUIRE);
++            Float32 makeupGain = 2.4f * inputScale;
+             for (UInt32 f = 0; f < take; ++f) {
+                 Float32 inL = (Float32)src[f * kChannels] / 32768.0f;
+                 Float32 inR = (Float32)src[f * kChannels + 1] / 32768.0f;
+diff --git a/package/audio/Tb710fuAudio.cpp b/package/audio/Tb710fuAudio.cpp
+index d374505..3538071 100644
+--- a/package/audio/Tb710fuAudio.cpp
++++ b/package/audio/Tb710fuAudio.cpp
+@@ -431,20 +431,14 @@ bool Tb710fuAudioDevice::bringUpI2c()
+ 
+ bool Tb710fuAudioDevice::loadAcf()
+ {
+-    if (!tb710fu_fw_open) {
+-        tb710fu_audio_note("acf: no firmware reader in this kernel\n");
+-        return false;
+-    }
++    // This image accepts only the stock .184 ACF embedded at build time.
++    if (!tb710fu_fw_open_addon_path) return false;
+     void *handle = nullptr;
+     uint64_t size = 0;
+-    int error = tb710fu_fw_open(options.acfPath, &handle, &size);
+-    if (error && tb710fu_fw_open_addon)
+-        error = tb710fu_fw_open_addon("aw88461_tb321fu.bin", &handle, &size);
+-    if (error && tb710fu_fw_open_addon_path)
+-        error = tb710fu_fw_open_addon_path("awinic/aw88461_tb321fu.bin", &handle, &size);
++    int error = tb710fu_fw_open_addon_path("awinic/aw88461_tb321fu.bin", &handle, &size);
+     if (error || !handle || !size) {
+         lastError = Tb710fuAudioErrorFirmware;
+-        tb710fu_audio_note("acf: unavailable on Data and in the boot addon (error %d)\n", error);
++        tb710fu_audio_note("acf: unavailable in BOE addon (error %d)\n", error);
+         return false;
+     }
+     if (size > 64 * 1024) { tb710fu_fw_close(handle); return false; }
+@@ -1111,6 +1105,17 @@ void Tb710fuAudioDevice::tickOnce()
+ {
+     const uint64_t now = nowUs();
+     IOLockLock(stateLock);
++    // Output may outlive a recording. Expire input even when the last client
++    // never calls StopIO. Retire late DSP completions before the next reader.
++    if ((streamMask & 2u) && now >= inputUntilUs) {
++        streamMask &= ~2u;
++        inputUntilUs = 0;
++        tb710fu_graph_retire_reads(&graph);
++        if (sharedHeader) {
++            const uint32_t head = __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE);
++            __atomic_store_n(&sharedHeader->fetched, head, __ATOMIC_RELEASE);
++        }
++    }
+     native_tb710fu_audio_stats[1] = (int32_t)options.stage;
+     if (link) {
+         const uint32_t epoch = __atomic_load_n(&linkEpoch, __ATOMIC_ACQUIRE);
+@@ -1135,12 +1140,21 @@ void Tb710fuAudioDevice::tickOnce()
+             (void)tb710fu_graph_timeout(&graph, tickNow);
+             bool holdForMicHw = false;
+             if (options.enableCapture && graph.step == Tb710fuGraphMicPrepare && !graph.waiting && !micHwInitDone) {
++                if (!micClockWaitUs) micClockWaitUs = tickNow;
+                 if (micClockReady == 7u) {
+                     initMicHardware();
+                     tickNow = nowUs();
+-                } else {
++                } else if (tickNow - micClockWaitUs < 2000000ULL) {
+                     holdForMicHw = true;
+                 }
++                // At MicPrepare playback has already started, no APM command is
++                // outstanding. Do not block an otherwise working speaker forever.
++                if (!holdForMicHw && !micHwOk) {
++                    options.enableCapture = 0;
++                    graph.config.open_capture = 0;
++                    graph.step = Tb710fuGraphRunning;
++                    printf("BOE audio: input unavailable, playback retained\n");
++                }
+             }
+             if (!holdForMicHw)
+                 (void)tb710fu_graph_pump(&graph, tickNow);
+diff --git a/package/audio/Tb710fuAudioService.cpp b/package/audio/Tb710fuAudioService.cpp
+index bf53320..31a579e 100644
+--- a/package/audio/Tb710fuAudioService.cpp
++++ b/package/audio/Tb710fuAudioService.cpp
+@@ -303,6 +303,12 @@ int Tb710fuAudioDevice::setMute(uint32_t mute)
+ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
+ {
+     IOLockLock(stateLock);
++    if (on && (mask & 2u) && (!options.enableCapture || !micHwOk ||
++                              graph.step != Tb710fuGraphRunning || !linkReady())) {
++        IOLockUnlock(stateLock);
++        return -1;
++    }
++    if (mask & 2u) inputUntilUs = on ? nowUs() + 350000ULL : 0;
+     if (on && (mask & 1u) && !(streamMask & 1u)) {
+         ampEnableAttempts = 0;
+         ampEnableAfterUs = 0;
+@@ -370,7 +376,7 @@ int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
+ {
+     if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader) return -1;
+     IOLockLock(stateLock);
+-    if (graph.step != Tb710fuGraphRunning || !options.enableCapture || !linkReady()) {
++    if (graph.step != Tb710fuGraphRunning || !options.enableCapture || !(streamMask & 2u) || !linkReady()) {
+         IOLockUnlock(stateLock);
+         return -1;
+     }
+diff --git a/package/audio/Tb710fuAudioService.h b/package/audio/Tb710fuAudioService.h
+index ebc82dd..76a9fc3 100644
+--- a/package/audio/Tb710fuAudioService.h
++++ b/package/audio/Tb710fuAudioService.h
+@@ -166,6 +166,8 @@ public:
+     uint32_t micClockSent = 0;
+     uint32_t micClockReady = 0;
+     uint32_t captureDrops = 0;
++    uint64_t micClockWaitUs = 0;
++    uint64_t inputUntilUs = 0; // renewed by HAL ReadInput only, never by speaker writes
+     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
+ 
+     bool setup();
+diff --git a/package/power/Tb321fuButtons.cpp b/package/power/Tb321fuButtons.cpp
+index 5607f8a..3884801 100644
+--- a/package/power/Tb321fuButtons.cpp
++++ b/package/power/Tb321fuButtons.cpp
+@@ -297,15 +297,21 @@ bool setup() {
+ 
+ void show(uint32_t mask) {
+     native_buttons_stats[3] = static_cast<int32_t>(mask);
+-    if (native_buttons_post(mask)) native_buttons_stats[2] = native_buttons_stats[2] + 1;
++    const bool delivered = native_buttons_post(mask);
++    if (delivered) native_buttons_stats[2] = native_buttons_stats[2] + 1;
++    if (native_buttons_stats[1] < 40)
++        printf("[TB321FU-BTN] consumer %x delivered %u\n", mask, (unsigned)delivered);
+ }
+ 
+ void userActive() {
+     if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "tb321fu power button");
+ }
+ 
+-void waitForEvent(uint32_t &seen) {
+-    assert_wait((event_t)&gEvents, THREAD_UNINT);
++// A lost release edge must not turn a tap into an indefinitely held HID button.
++// Recheck only while pressed. Idle still sleeps until the next hardware interrupt.
++void waitForEvent(uint32_t &seen, bool down) {
++    if (down) assert_wait_timeout((event_t)&gEvents, THREAD_UNINT, 40, NSEC_PER_MSEC);
++    else assert_wait((event_t)&gEvents, THREAD_UNINT);
+     if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+     else thread_block(THREAD_CONTINUE_NULL);
+     seen = gEvents;
+@@ -317,9 +323,16 @@ void buttonsThread(void *, wait_result_t) {
+     const bool armed = setup();
+     bool swallow = false;   // the press now down only turned the screen on
+     uint64_t pressed = 0;
++    uint64_t began = 0;
++    bool pending = false, longPress = false;
++    // Hold for the original macOS power report. Short taps operate the existing
++    // KTZ8866 display path. No system sleep, shutdown or synthetic key on a tap.
++    constexpr uint64_t passAfterNs = 800000000ULL;
+     for (;;) {
+         if (__atomic_exchange_n(&gWoke, 0u, __ATOMIC_ACQ_REL)) {
++            pending = longPress = false;
+             swallow = true;
++            tb321fu_bl_set_sleep(false);
+             userActive();
+         }
+         if (const uint32_t asked = __atomic_exchange_n(&gAsked, 0u, __ATOMIC_ACQ_REL)) {
+@@ -334,18 +347,40 @@ void buttonsThread(void *, wait_result_t) {
+         }
+         uint32_t mask = armed ? readPressed() : 0;
+         if (mask & kReportPower) __atomic_store_n(&gProven, 1u, __ATOMIC_RELEASE);
+-        if (mask != last) {
+-            if (native_buttons_stats[1] < 40) printf("[TB321FU-BTN] buttons %x, screen %s\n", mask, tb321fu_bl_screen_off() ? "off" : "on");
+-            if ((mask & ~last & kReportPower) && !swallow && tb321fu_bl_screen_off()) {
++        const uint32_t hardware = mask;
++        if (hardware != last && native_buttons_stats[1] < 40)
++            printf("[TB321FU-BTN] buttons %x, screen %s\n", hardware, tb321fu_bl_screen_off() ? "off" : "on");
++        if ((hardware & ~last & kReportPower) && !swallow) {
++            if (tb321fu_bl_screen_off()) {
+                 swallow = true;
++                tb321fu_bl_set_sleep(false);
+                 userActive();
++                printf("[TB321FU-BTN] tap wake\n");
++            } else {
++                pending = true;
++                began = mach_absolute_time();
+             }
+-            last = mask;
+         }
+-        if (swallow) {
+-            if (!(mask & kReportPower)) swallow = false;
+-            mask &= ~kReportPower;
++        if (pending) {
++            uint64_t ns = 0;
++            absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++            if (hardware & ~kReportPower) { // do not blank during a volume chord
++                pending = false;
++                swallow = true;
++            } else if ((hardware & kReportPower) && ns >= passAfterNs) {
++                pending = false;
++                longPress = true;
++            } else if (!(hardware & kReportPower)) {
++                pending = false;
++                if (!tb321fu_bl_screen_off()) {
++                    tb321fu_bl_set_sleep(true);
++                    printf("[TB321FU-BTN] tap blank %u\n", (unsigned)tb321fu_bl_screen_off());
++                }
++            }
+         }
++        last = hardware;
++        if (!longPress || swallow) mask &= ~kReportPower;
++        if (!(hardware & kReportPower)) swallow = longPress = false;
+         const uint32_t shown = static_cast<uint32_t>(native_buttons_stats[3]);
+         if (mask & ~shown & kReportPower) pressed = mach_absolute_time();
+         if (shown & ~mask & kReportPower) {
+@@ -354,7 +389,7 @@ void buttonsThread(void *, wait_result_t) {
+             if (ns / 1000000 < kShortestPower) IOSleep(kShortestPower - static_cast<uint32_t>(ns / 1000000));
+         }
+         if (mask != shown) show(mask);
+-        waitForEvent(seen);
++        waitForEvent(seen, last != 0);
+     }
+ }
+ }  // namespace

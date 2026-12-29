@@ -1,0 +1,497 @@
+Source: PolCPP/unixnu-y700-gen3 @ 265d634c6de8aa8bb0a8d532add8c2372806d8cd
+BOE port changes, 2026-12-29. Preserve the SPDX notices of each file. See NOTICE.md.
+BOE .184 checks, 12 GiB RAM profile, portable build, 10-contact HID and unbound storage
+
+diff --git a/board.toml b/board.toml
+index f840ce2..f3bf7bd 100644
+--- a/board.toml
++++ b/board.toml
+@@ -57,12 +57,12 @@ DEAD_MAN_BITE_PROBE = "FALSE"
+ 
+ [bootimg]
+ dtb = ".cache/firmware/dtb/006.dtb"
+-dtb_sha256 = "069b18f2f34da7b81ca95a3459add999d6f6a22e670b0ba2380fdcd27cf9869b"
++dtb_sha256 = "5a371e2f7bf02524113457ff42f134798f1390da880f44632278ab7c1d66bf5b"
+ abl_budget = 87547904
+ 
+ [bootimg.avb]
+ partition_name = "boot"
+-rollback_index = 1751673600
++rollback_index = 1770249600
+ 
+ [[bootimg.dtb_node]]
+ path = "/reserved-memory/splash_region"
+@@ -72,8 +72,7 @@ props = [
+ ]
+ 
+ [userdata]
+-first_lba = 34670336
+-last_lba = 60884986
++# No partition is assumed. Supply and verify bounds locally before any image creation.
+ lba_bytes = 4096
+ 
+ [payload]
+@@ -86,9 +85,9 @@ root_policies = "{tree}/build/tb321fu-source-storage/root-policies.bin"
+ 
+ [payload.adt]
+ chip_id = "0x6050"
+-owned_memory_size = "0x27fc00000"
++owned_memory_size = "0x200000000"
+ owned_memory_excluded_ranges = 64
+-owned_memory_outside_ranges = 12
++# No additional board ranges are supplied on BOE. Omit the matching loader table too.
+ unique_chip_id = "required"
+ packed_data_ramdisk = true
+ # The Data volume is on the unixnu partition. Without this hw.ephemeral_storage is 1, usermanagerd makes no persona
+@@ -107,8 +106,4 @@ ideal-screen-colorspace = "sRGB"
+ vmm-present = 1
+ "kern.maxvnodes" = 32768
+ 
+-# Memory below the window that is free once the firmware is gone: (base, size) pairs of 64-bit values, little-endian. All of it is
+-# ordinary memory to Android (live /memory) and in no fixed region of its /reserved-memory but the two of the virtual machines
+-# Android would start: 0x84a00000+0x2100000, 0xa2400000+0x4c00000, 0xa8000000+0x10000000, 0xe1c00000+0x1dc00000. The third is where the boot loader put this image.
+-[adt.chosen.bytes]
+-tb321fu-memory-outside = "0000a084000000000000100200000000000040a2000000000000c00400000000000000a80000000000000010000000000000c0e1000000000000c01d00000000"
++# Do not import the other tablet's optional low memory ranges.
+diff --git a/configs/tb321fu_macos_defconfig b/configs/tb321fu_macos_defconfig
+index 519db24..6458364 100644
+--- a/configs/tb321fu_macos_defconfig
++++ b/configs/tb321fu_macos_defconfig
+@@ -14,4 +14,4 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+ CONFIG_XNU_OWNER_DATA_MOUNT=y
+ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+-CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_TB321FU_OWNER_ROOT=1"
++CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_TB321FU_OWNER_ROOT=1 -fmacro-prefix-map={tree}/.cache/xnu-work=."
+diff --git a/firmware/overlay/Resources/Configs/tb321fu.toml b/firmware/overlay/Resources/Configs/tb321fu.toml
+index 3bfdb4c..0925605 100644
+--- a/firmware/overlay/Resources/Configs/tb321fu.toml
++++ b/firmware/overlay/Resources/Configs/tb321fu.toml
+@@ -22,4 +22,4 @@ dtb_offset = 0x01f00000
+ tags_offset = 0x00000100
+ pagesize = 4096
+ os_version = "14.0.0"
+-os_patch_level = "2025-07-05"
++os_patch_level = "2026-02-05"
+diff --git a/package/input/Tb321fuTouchScreenHid.h b/package/input/Tb321fuTouchScreenHid.h
+index 7fd9dc0..cf7a009 100644
+--- a/package/input/Tb321fuTouchScreenHid.h
++++ b/package/input/Tb321fuTouchScreenHid.h
+@@ -2,8 +2,9 @@
+ // Standard HID 1.11 multi-touch Touch Screen (Digitizer 0x0D / Touch Screen 0x04) for TB321FU macOS 27.3.
+ // Ported from UniXNU-xiaomipad8pro / onepluspad-2pro-macos TouchScreenHid.h with TB321FU 8.8" CSOT NT36523N
+ // physical panel dimensions (1600x2560 @ 343 PPI -> 118.5 x 189.6 mm = 1185 x 1896 tenths of mm).
++// BOE .184 uses the same geometry. Basic orientation tested. Ten simultaneous contacts remain unverified.
+ //
+-// Report (ID 1, 49 bytes): eight 6-byte slots.
++// Report (ID 1, 61 bytes): ten 6-byte slots.
+ //   byte 0: bit 0 Tip Switch, bit 1 In Range, bit 2 Touch Valid, bit 3 Untouch (with Tip: cancel), bits 4-7 zero
+ //   byte 1: Contact Identifier (0 = empty; slot + 1 keeps BackBoard path index < 30)
+ //   bytes 2-3: X (LE16, 0..32767)
+@@ -17,9 +18,10 @@ namespace tb321futouch {
+ constexpr uint32_t kScreenVendorId = 0x1af4;
+ constexpr uint32_t kScreenProductId = 0x5453;
+ constexpr uint32_t kScreenLocationId = 0x54425453;  // 'TBTS'
+-constexpr unsigned kScreenSlots = 8;
++constexpr unsigned kScreenSlots = 10;
+ constexpr unsigned kScreenSlotBytes = 6;
+-constexpr unsigned kScreenReportBytes = 1 + kScreenSlots * kScreenSlotBytes;  // 49
++constexpr unsigned kScreenReportBytes = 1 + kScreenSlots * kScreenSlotBytes;  // 61
++static_assert(kScreenReportBytes == 61, "ten complete BOE contacts");
+ constexpr uint8_t kScreenReportId = 1;
+ constexpr int32_t kScreenMax = 32767;
+ // TB321FU 8.8" 1600x2560 @ 343 PPI portrait panel: 118.5 mm x 189.6 mm (in 0.1 mm units).
+diff --git a/package/input/Touch.cpp b/package/input/Touch.cpp
+index faa8617..abe295f 100644
+--- a/package/input/Touch.cpp
++++ b/package/input/Touch.cpp
+@@ -354,10 +354,16 @@ bool load(Touch &t)
+         return false;
+     }
+     struct nvt_fw_info info = {};
+-    const int known = nvt_get_fw_info(&c, &info);
++    int known = nvt_get_fw_info(&c, &info);
++    // Retry reads only. Never accept the wrong panel or reload firmware on a mismatch.
++    for (unsigned retry = 0; known && retry < 2; ++retry) {
++        IOSleep(40);
++        known = nvt_get_fw_info(&c, &info);
++    }
+     printf("tb321fu touch: firmware info %d, version %02x type %02x, %u by %u, up to %u %u, pid %04x\n", known, info.fw_ver,
+            info.fw_type, info.x_num, info.y_num, info.abs_x_max, info.abs_y_max, info.pid);
+-    return true;
++    // BOE on this TB321FU reported 0x6082 after the volatile firmware download.
++    return known == 0 && info.pid == 0x6082;
+ }
+ 
+ uint64_t nowNs()
+@@ -379,7 +385,8 @@ bool signalled(const Touch &t)
+ 
+ void follow(Touch &t)
+ {
+-    uint8_t report[CHIP_REPORT_BYTES];
++    uint8_t report[CHIP_REPORT_BYTES] = {};
++    unsigned consecutive = 0;
+     struct chip_finger fingers[CHIP_FINGERS];
+     uint32_t reads = 0, good = 0, bad = 0, errors = 0, taps = 0, posts = 0, lost = 0, reloads = 0, dead = 0, burst = 0;
+     uint32_t signals = 0, quiet = 0, waited = 0, missed = 0, strokes = 0;
+@@ -414,15 +421,16 @@ void follow(Touch &t)
+         enum chip_report kind = CHIP_BAD;
+         if (chip_read(&t.chip, report)) {
+             t.busError = 0;
+-            if (++errors > 200) {
++            ++errors;
++            if (++consecutive > 200) {
+                 break;
+             }
+         } else {
++            consecutive = 0;
+             kind = chip_decode(report, fingers, &count);
+         }
+         if (++reads <= 3 || (signal && signals <= 12)) {
+-            printf("tb321fu touch: read %u signal %u kind %d fingers %u, %02x %02x %02x %02x %02x %02x sum %02x\n", reads, signals,
+-                   kind, count, report[0], report[1], report[2], report[3], report[4], report[5], report[64]);
++            printf("tb321fu touch: read %u signal %u kind %d fingers %u\n", reads, signals, kind, count);
+         }
+         if (count && !signal && !held && !always && ++missed == 3) {
+             always = true;
+@@ -493,7 +501,7 @@ void follow(Touch &t)
+                 native_screen_post(all, count) ? ++posts : ++lost;
+             }
+             if (count > shownFingers && ++taps <= 40) {
+-                printf("tb321fu touch: %u fingers, the first at %d %d\n", count, fingers[0].x, fingers[0].y);
++                printf("tb321fu touch: %u fingers\n", count);
+             }
+             shownFingers = count;
+             continue;
+@@ -516,7 +524,7 @@ void follow(Touch &t)
+                 // The pointer arrives before it presses, so what is under it can notice.
+                 native_pointer_post(0, px, py) ? ++posts : ++lost;
+                 if (++taps <= 40) {
+-                    printf("tb321fu touch: finger %d of %u at %d %d\n", held, count, x, y);
++                    printf("tb321fu touch: finger %d of %u\n", held, count);
+                 }
+             } else if (moved || !pressed) {
+                 native_pointer_post(1, px, py) ? ++posts : ++lost;
+@@ -534,6 +542,9 @@ void follow(Touch &t)
+             pressed = false;
+         }
+     }
++    if (shownFingers) {
++        native_screen_post(nullptr, 0);
++    }
+     if (held) {
+         uint32_t px, py;
+         place(x, y, &px, &py);
+@@ -550,7 +561,7 @@ void run(void *, wait_result_t)
+     // After storage and USB have their routes and the log is up.
+     IOSleep(20000);
+     Touch *t = IOMallocType(Touch);
+-    bool ok = observe(*t);
++    bool ok = t && observe(*t);
+     if (ok && stage >= 2) {
+         ok = power(*t);
+     }
+diff --git a/package/input/TouchChip.h b/package/input/TouchChip.h
+index ff59abd..c36ddd5 100644
+--- a/package/input/TouchChip.h
++++ b/package/input/TouchChip.h
+@@ -1,6 +1,6 @@
+ // Copyright (c) 2026, UniXNU contributors. All rights reserved.
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// The NT36523N of the TB321FU's CSOT panel: it computes the finger positions itself. Register addresses, the order of the
++// TB321FU NT36523 family, originally tested on CSOT. The controller computes the finger positions. Register addresses, the order of the
+ // firmware download and the report layout were read from the tablet's own nvt_36xxx.ko; no code of it is used. No I/O of
+ // its own: everything goes through struct nvt_bus. Host-tested by scripts/input-cases/touch-chip-test.c.
+ #ifndef TB321FU_TOUCH_CHIP_H
+diff --git a/scripts/boe184.py b/scripts/boe184.py
+new file mode 100755
+index 0000000..e4e6e8b
+--- /dev/null
++++ b/scripts/boe184.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Offline TB321FU guard. Panel convention from the local 12+256 port's tb321fu_touch.py.
++Use a raw live FDT recorded on the target, never one inferred from the vendor image.
++"""
++from pathlib import Path
++import hashlib
++import json
++import re
++import subprocess
++import tomllib
++
++FIRMWARE = 'novatek/novatek_ts_boe_fw.bin'
++DIGEST = '9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d'
++STOCK = '5a371e2f7bf02524113457ff42f134798f1390da880f44632278ab7c1d66bf5b'
++XBL = '4ce7e3c606f86544f897502dc970fc0bf02e9dba536b6636e267f30834f505cc'
++BASE = 0x8c0000000
++SIZE = 8 << 30
++
++
++def check(ok, msg):
++    if not ok:
++        raise ValueError(msg)
++
++
++def match_panel(bootargs):
++    values = re.findall(r'(?:^|\s)msm_drm\.dsi_display0=(\S*)', bootargs)
++    check(len(values) == 1 and re.fullmatch(
++        r'(?:0:)?qcom,mdss_dsi_kirby_nt36523n?_boe_dsc_vid:?', values[0]),
++        'expected exactly one BOE NT36523 primary panel')
++
++
++def memory(reg):
++    cells = [int(i, 16) for i in reg.split()]
++    check(len(cells) % 4 == 0 and all(0 <= v < 1 << 32 for v in cells), 'invalid DRAM tuples')
++    banks = []
++    for h, l, sh, sl in zip(*[iter(cells)] * 4):
++        length = sh << 32 | sl
++        if length:
++            banks.append((h << 32 | l, length))
++    banks.sort()
++    check(all(a+n <= b for (a, n), (b, _) in zip(banks, banks[1:])), 'overlapping DRAM banks')
++    end = BASE
++    for a, n in banks:
++        if a == end:
++            end += n
++    check(end == 0xb00000000 and sum(n for _, n in banks) == 0x2d1d9e000,
++          'unexpected DRAM map for the 12 GB unit')
++    return end - BASE
++
++
++def verify(device):
++    cache = device / '.cache/firmware'
++    board = tomllib.loads((device / 'board.toml').read_text())
++    for name, digest in [(FIRMWARE, DIGEST), ('dtb/006.dtb', STOCK), ('xbl_config_a', XBL)]:
++        file = cache / name
++        check(file.is_file() and not file.is_symlink() and
++              hashlib.sha256(file.read_bytes()).hexdigest() == digest, 'mismatched '+name)
++    check((cache / FIRMWARE).stat().st_size == 196608, 'firmware length')
++    check(board['bootimg']['dtb_sha256'] == STOCK and
++          board['bootimg']['avb']['rollback_index'] == 1770249600, 'expected PRC .184 boot profile')
++    cfg = tomllib.loads((device / 'firmware/overlay/Resources/Configs/tb321fu.toml').read_text())
++    check(cfg['boot_image']['os_patch_level'] == '2026-02-05', 'unexpected PRC .184 boot header date')
++    check(int(board['payload']['adt']['owned_memory_size'], 0) == SIZE, 'expected 8 GiB window')
++    check(not board['payload']['adt'].get('owned_memory_outside_ranges'),
++          'unexpected loader table for memory outside the BOE window')
++    check('tb321fu-memory-outside' not in board.get('adt', {}).get('chosen', {}).get('bytes', {}),
++          'foreign low DRAM override')
++    fdt = cache / 'live.dtb'
++    def prop(kind, node, key):
++        return subprocess.check_output(['fdtget', '-t', kind, fdt, node, key], text=True).strip()
++    match_panel(prop('s', '/chosen', 'bootargs'))
++    extent = memory(prop('x', '/memory', 'reg'))
++    result = dict(panel='BOE', controller='NT36523', expected_pid='0x6082',
++                  window_bytes=SIZE, contiguous_high_bytes=extent, stock='PRC .184',
++                  touch_sha256=DIGEST, offline=True, ready_to_flash=False)
++    return result
++
++
++if __name__ == '__main__':
++    print(json.dumps(verify(Path(__file__).resolve().parents[1]), indent=2))
+diff --git a/scripts/build-tb321fu-legacy-display.py b/scripts/build-tb321fu-legacy-display.py
+old mode 100644
+new mode 100755
+index 514b14b..1e58a46
+--- a/scripts/build-tb321fu-legacy-display.py
++++ b/scripts/build-tb321fu-legacy-display.py
+@@ -6,9 +6,11 @@ import hashlib
+ import importlib.util
+ import json
+ import os
++import runpy
+ import shutil
+ import struct
+ import subprocess
++import sys
+ import tomllib
+ from pathlib import Path
+ 
+@@ -32,8 +34,8 @@ NET_HEADERS_GIT = 'https://github.com/apple-oss-distributions/IONetworkingFamily
+ HID_FIXTURE = f'hid-device-{BUILD}.json'
+ HID_INIT = '__GLOBAL__sub_I_Pointer.cpp'
+ HID_FAMILY = ('IOHIDDevice',)
+-TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_csot_fw.bin', 196608,
+-                  'd668c0cdc69dccb007db8eab4a70ff003fb0e400284760731edd5b737203f5d5')
++TOUCH_FIRMWARE = ('.cache/firmware/novatek/novatek_ts_boe_fw.bin', 196608,
++                  '9397719683cf6acd6cf4c16888f516ed0209e3d6866baeff9e3151deb9caa61d')
+ KERNEL_TEXT = ('d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
+                0xfffffe000ba90000, 0xfffffe000c4a0000)
+ DRIVER = ('NativeLegacyDisplay.cpp', 'NativeLegacyRequest.h', 'NativeGpuTrace.h', 'NativeGOPWire.h',
+@@ -834,11 +836,13 @@ def main():
+     require(pinned == NET_HEADERS_COMMIT, f'{headers} is at {pinned}, not {NET_HEADERS} {NET_HEADERS_COMMIT}')
+     (net_out / 'include/IOKit/network').symlink_to(headers)
+     macosx = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path']).strip()
++    # The WSL kernel SDK exports TargetConditionals.h separately.
++    sdk_headers = ['-idirafter', f'{macosx}/usr/include'] if sys.platform == 'linux' else []
+     kernel_headers = f'{macosx}/System/Library/Frameworks/Kernel.framework/Headers'
+     net_object = net_out / 'Ethernet.o'
+     net_source = device / 'package/network/Ethernet.cpp'
+     compile_source(build, target, record, net_source, net_object, ['-I', str(net_out / 'include'), *includes],
+-                   ['-idirafter', kernel_headers, f'-DTB321FU_ETHERNET_CONTROLLER_SIZE={net_abi["instance_size"]}',
++                   ['-idirafter', kernel_headers, *sdk_headers, f'-DTB321FU_ETHERNET_CONTROLLER_SIZE={net_abi["instance_size"]}',
+                     f'-DTB321FU_ETHERNET_INTERFACE_SIZE={net_abi["interface_instance_size"]}'])
+     net_raw = net_object.read_bytes()
+     net_bindings, net_slots, net_reds = family_plan(net_raw, 'Tb321fuEthernet', 'IOEthernetController', net_abi, slide,
+@@ -862,14 +866,15 @@ def main():
+     package = device / 'package/input'
+     pointer_source, pointer_object = package / 'Pointer.cpp', hid_out / 'Pointer.o'
+     compile_source(build, target, record, pointer_source, pointer_object, ['-I', str(hid_out / 'include'), *includes],
+-                   ['-idirafter', kernel_headers, f'-DTB321FU_HID_DEVICE_SIZE={hid_abi["instance_size"]}'])
++                   ['-idirafter', kernel_headers, *sdk_headers, f'-DTB321FU_HID_DEVICE_SIZE={hid_abi["instance_size"]}'])
+     hid_bindings, hid_slots, hid_reds = family_plan(pointer_object.read_bytes(), 'Tb321fuPointer', 'IOHIDDevice', hid_abi,
+                                                     slide, HID_FAMILY, kernel)
+     pointer_late = hid_out / 'Pointer.late.o'
+     run([objcopy, '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol={HID_INIT}', pointer_object, pointer_late])
++    runpy.run_path(str(device / 'scripts' / 'boe184.py'))['verify'](device)
+     touch_image = device / TOUCH_FIRMWARE[0]
+     require(touch_image.is_file() and touch_image.stat().st_size == TOUCH_FIRMWARE[1] and
+-            sha(touch_image) == TOUCH_FIRMWARE[2], f'{touch_image} is not the tablet\'s own novatek_ts_csot_fw.bin')
++            sha(touch_image) == TOUCH_FIRMWARE[2], 'BOE NT36523 firmware size or digest mismatch')
+     touch_blob = hid_out / 'TouchFirmware.c'
+     touch_blob.write_text('#include <stdint.h>\nconst uint32_t native_touch_firmware_size = %d;\n'
+                           '__attribute__((section("__DATA,__firmware"))) const uint8_t native_touch_firmware[%d] = {%s};\n' %
+diff --git a/scripts/build-tb321fu-source-storage.py b/scripts/build-tb321fu-source-storage.py
+index 1e9df79..c2e97ab 100755
+--- a/scripts/build-tb321fu-source-storage.py
++++ b/scripts/build-tb321fu-source-storage.py
+@@ -245,11 +245,30 @@ def host(command, log, env):
+ 
+ def host_cases(staged, unlocked, device, out, ram):
+     out.mkdir(parents=True, exist_ok=True)
+-    env = dict(os.environ, PATH='/usr/bin:' + os.environ.get('PATH', ''))
+-    openssl = subprocess.run(['brew', '--prefix', 'openssl@3'], check=True, text=True,
+-                             stdout=subprocess.PIPE).stdout.strip()
+-    passed = [host([sys.executable, str(staged / 'tests/check_root_path_host.py'), '--output', str(out / 'root-path'),
+-                    '--openssl-prefix', openssl], out / 'root-path.log', env)]
++    if sys.platform == 'linux':
++        # The XNU clang shim cross-compiles. These sanitizer binaries run on the host.
++        llvm = os.environ.get('LLVM_CONFIG', 'llvm-config')
++        bindir = subprocess.check_output([llvm, '--bindir'], text=True).strip()
++        env = dict(os.environ, PATH=bindir + ':/usr/bin:/bin')
++        # UniXNU sets warning options specific to the newer target compiler.
++        env.pop('CCC_OVERRIDE_OPTIONS', None)
++        cxx = ['clang++']
++        openssl = subprocess.check_output(['pkg-config', '--variable=prefix', 'openssl'], text=True).strip()
++    else:
++        env = dict(os.environ, PATH='/usr/bin:' + os.environ.get('PATH', ''))
++        cxx = ['xcrun', 'clang++']
++        openssl = subprocess.check_output(['brew', '--prefix', 'openssl@3'], text=True).strip()
++    window = staged / 'tests/RootWindowRead.cpp'
++    original = window.read_bytes()
++    try:
++        # Linux LP64 defines UINT64_MAX as unsigned long. Match both initializer types.
++        if sys.platform == 'linux':
++            window.write_bytes(original.replace(b'{0ULL,UINT64_MAX}', b'{uint64_t{0},UINT64_MAX}'))
++        passed = [host([sys.executable, str(staged / 'tests/check_root_path_host.py'), '--output',
++                        str(out / 'root-path'), '--openssl-prefix', openssl], out / 'root-path.log', env)]
++    finally:
++        if sys.platform == 'linux':
++            window.write_bytes(original)
+     cases = [(staged / f'tests/{name}.cpp', [], []) for name in SHENG_CASES]
+     cases += [(device / 'scripts/ufs-cases/TakeoverCheck.cpp', ['-I', str(staged)], []),
+               (device / 'scripts/ufs-cases/StorageGate.cpp', ['-I', str(device / 'package')], []),
+@@ -264,12 +283,12 @@ def host_cases(staged, unlocked, device, out, ram):
+                ['-O1', '-Wno-unused-function', '-I', str(staged), '-I', str(ram)], [])]
+     for source, includes, arguments in cases:
+         binary = out / source.stem
+-        host(['xcrun', 'clang++', *HOST, *includes, str(source), '-o', str(binary)], out / f'{source.stem}.build.log',
++        host([*cxx, *HOST, *includes, str(source), '-o', str(binary)], out / f'{source.stem}.build.log',
+              env)
+         passed.append(host([str(binary), *arguments], out / f'{source.stem}.log', env))
+     lock = device / 'scripts/ufs-cases/HostLock.cpp'
+     binary = out / 'HostLockUnlocked'
+-    host(['xcrun', 'clang++', *HOST, '-I', str(unlocked), str(lock), '-o', str(binary)],
++    host([*cxx, *HOST, '-I', str(unlocked), str(lock), '-o', str(binary)],
+          out / 'HostLockUnlocked.build.log', env)
+     result = subprocess.run([str(binary)], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=120)
+@@ -284,7 +303,7 @@ def host_cases(staged, unlocked, device, out, ram):
+         case = out / f'ProbeDma{value}.cpp'
+         case.write_text('#include <cstdint>\nnamespace {\n#include "RootTransportLayout.h"\n}\n'
+                         f'static_assert(kDmaBytes == {value}, "probe 7 allocates the root path DMA size");\n')
+-        result = subprocess.run(['xcrun', 'clang++', '-std=c++17', '-fsyntax-only', '-I', str(staged), str(case)],
++        result = subprocess.run([*cxx, '-std=c++17', '-fsyntax-only', '-I', str(staged), str(case)],
+                                 env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+         if (result.returncode == 0) != compiles:
+             raise SystemExit(f'probe 7 DMA size case {value}: rc {result.returncode}, expected '
+diff --git a/scripts/build-tb321fu-wifi.py b/scripts/build-tb321fu-wifi.py
+old mode 100644
+new mode 100755
+index e6d48d9..214b105
+--- a/scripts/build-tb321fu-wifi.py
++++ b/scripts/build-tb321fu-wifi.py
+@@ -199,7 +199,7 @@ def build_ath12k(module, out_dir, target):
+         '-target', TARGET, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common',
+         '-fno-strict-aliasing', '-fwrapv', '-fno-stack-protector', '-Wno-incompatible-pointer-types',
+         '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer',
+-        '-std=gnu11', '-w',
++        '-std=gnu11', '-w', f'-fmacro-prefix-map={module}=Ath12kWifi',
+         '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
+         '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
+         '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
+diff --git a/scripts/check-tb321fu-userdata.py b/scripts/check-tb321fu-userdata.py
+index 4ae3fea..725009b 100755
+--- a/scripts/check-tb321fu-userdata.py
++++ b/scripts/check-tb321fu-userdata.py
+@@ -32,6 +32,8 @@ def seed_rules():
+ 
+ def capacity():
+     spec = tomllib.loads((DEVICE / 'board.toml').read_text())['userdata']
++    if 'first_lba' not in spec or 'last_lba' not in spec:
++        raise SystemExit('No verified unixnu partition for this board. Cannot validate an installation image.')
+     return (spec['last_lba'] - spec['first_lba'] + 1) * spec['lba_bytes']
+ 
+ 
+diff --git a/tests/test_boe184.py b/tests/test_boe184.py
+new file mode 100644
+index 0000000..eba9cf1
+--- /dev/null
++++ b/tests/test_boe184.py
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Source: local BOE .184 input guard. The test banks are synthetic.
++from pathlib import Path
++import runpy
++import unittest
++
++scripts = Path(__file__).resolve().parents[1] / 'scripts'
++guard = runpy.run_path(str(scripts / 'boe184.py'))
++panel = guard['match_panel']
++memory = guard['memory']
++PRIMARY = 'msm_drm.dsi_display0=qcom,mdss_dsi_kirby_nt36523_boe_dsc_vid:'
++BANKS = '0 80000000 0 91d9e000 9 80000000 1 80000000 8 c0000000 0 c0000000'
++
++
++class BOE184Tests(unittest.TestCase):
++    def test_panel(self):
++        panel('quiet ' + PRIMARY + ' loglevel=4')
++        panel(PRIMARY[:-1])
++
++    def test_wrong_or_ambiguous_panel(self):
++        for value in ('', PRIMARY.replace('boe', 'csot'), PRIMARY + 'extra',
++                      PRIMARY.replace('display0', 'display1'), PRIMARY + ' ' + PRIMARY,
++                      PRIMARY + ' ' + PRIMARY.replace('boe', 'csot')):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                panel(value)
++
++    def test_unsorted_adjacent_banks(self):
++        self.assertEqual(memory(BANKS), 9 << 30)
++
++    def test_wrong_banks(self):
++        for value in (BANKS + ' 0', BANKS + ' 0 90000000 0 1000',
++                      BANKS.replace('9 80000000', '9 80001000'),
++                      BANKS.replace('1 80000000', '1 40000000'),
++                      BANKS.replace('91d9e000', '91d9d000')):
++            with self.subTest(value=value), self.assertRaises(ValueError):
++                memory(value)
++
++    def test_no_unixnu_partition(self):
++        capacity = runpy.run_path(str(scripts / 'check-tb321fu-userdata.py'))['capacity']
++        with self.assertRaisesRegex(SystemExit, 'No verified unixnu partition'):
++            capacity()
++
++
++if __name__ == '__main__':
++    unittest.main()

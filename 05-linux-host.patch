@@ -1,0 +1,144 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+Source: UniXNU 0c1bac3d51a3009dca1708b15a5198f4b43d057a, Linux build adaptations, 2026-12-29.
+
+diff --git a/scripts/build-adreno740-accelerator.py b/scripts/build-adreno740-accelerator.py
+index 8ce0e6b..fcd516d 100644
+--- a/scripts/build-adreno740-accelerator.py
++++ b/scripts/build-adreno740-accelerator.py
+@@ -121,7 +121,10 @@ else:
+     asm.write_text(''.join(f'.globl {n}\n.set {n}, {a:#x}\n' for n, a in sorted(bindings.items()) if n in undefined))
+ run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
+ 
+-llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
++if sys.platform == 'linux':
++    llvm = Path(run([os.environ.get('LLVM_CONFIG', 'llvm-config'), '--bindir'], text=True).strip())
++else:
++    llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+ late = OUT / 'NativeAdrenoAccelerator.late.o'
+ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+      '--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp', obj, late])
+diff --git a/scripts/linux/prepare-xnu.py b/scripts/linux/prepare-xnu.py
+index efef7a6..6debe0e 100755
+--- a/scripts/linux/prepare-xnu.py
++++ b/scripts/linux/prepare-xnu.py
+@@ -9,6 +9,7 @@
+ Each rewrite checks whether it is still needed, so both modes can run on every build.
+ """
+ from pathlib import Path
++import os
+ import shutil
+ import subprocess
+ import sys
+@@ -119,8 +120,10 @@ def build_cc_kext():
+     objects = src / 'cc_kext'
+     objects.mkdir(parents=True, exist_ok=True)
+     out.parent.mkdir(parents=True, exist_ok=True)
++    arch = os.environ.get('UNIXNU_XNU_ARCH', 'arm64')
++    target = arch + '-apple-ios' + os.environ.get('UNIXNU_IOS_VERSION', '17.0')
+     for name in PROFILE_SOURCES:
+-        subprocess.run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-arch', 'arm64', '-isysroot', FAKEROOT,
++        subprocess.run(['xcrun', 'clang', '-target', target, '-arch', arch, '-isysroot', FAKEROOT,
+                         '-mkernel', '-DKERNEL_USE', '-O3', '-fPIC', '-w',
+                         '-I', rt / 'include', '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',
+                         '-idirafter', src / 'Libc/include', '-idirafter', XNU / 'libsyscall/wrappers',
+diff --git a/scripts/linux/setup-toolchain.py b/scripts/linux/setup-toolchain.py
+index 2bbb6ed..4b3a190 100755
+--- a/scripts/linux/setup-toolchain.py
++++ b/scripts/linux/setup-toolchain.py
+@@ -11,7 +11,7 @@ layouts that xnu's makefiles expect are under PREFIX.
+ 
+ Host dependencies come from apt, dnf, pacman, zypper, or a preconfigured environment.
+ Clang and libclang are selected through llvm-config. Libraries and build products live under PREFIX.
+-The xcrun, plutil and codesign shims are installed in /usr/bin for xnu's makefiles.
++The xcrun and plutil shims are installed in /usr/bin. The build-only codesign shim stays in the CLT.
+ """
+ import argparse
+ import os
+@@ -30,8 +30,8 @@ LIBDISPATCH_REF = 'swift-6.4.0-RELEASE'
+ BOOTSTRAP_CMDS_TAG = 'bootstrap_cmds-138'
+ IIG_PORT_COMMIT = 'ea6d147d668ca15d490da638012243fcd705f30d'
+ LZFSE_COMMIT = 'e634ca58b4821d9f3d560cdc6df5dec02ffc93fd'
+-CLT_SHIMS = ('clang', 'clang++', 'cc', 'install', 'gm4')
+-USR_BIN_SHIMS = ('xcrun', 'plutil', 'codesign')
++CLT_SHIMS = ('clang', 'clang++', 'cc', 'install', 'gm4', 'codesign')
++USR_BIN_SHIMS = ('xcrun', 'plutil')
+ COMMON_PACKAGES = ['git', 'patch', 'flex', 'bison', 'bzip2', 'cpio', 'rsync', 'curl',
+                    'wget', 'ca-certificates', 'tcsh', 'unifdef', 'cmake', 'clang', 'lld', 'mtools']
+ PACKAGES = {
+diff --git a/scripts/unixnu/kernel.py b/scripts/unixnu/kernel.py
+index 9924ddb..18cee79 100644
+--- a/scripts/unixnu/kernel.py
++++ b/scripts/unixnu/kernel.py
+@@ -85,8 +85,8 @@ def toolchain_path(path=None):
+ def linux_env(ctx):
+     """Environment of the kernel step on a Linux host, with the toolchain of scripts/linux/setup-toolchain.py.
+ 
+-    The xcrun shim answers every --sdk query with the fakeroot this build makes. The target is plain arm64 for
+-    iOS 17, so the clang wrapper adds only the flag that keeps C++ static destructors in __mod_term_func.
++    The xcrun shim answers every --sdk query with the fakeroot this build makes. The architecture and deployment
++    follow the selected OS profile. The arm64e flags match the Linux clang wrapper defaults.
+     CCC_OVERRIDE_OPTIONS (read by the clang driver itself, so also by the archive builders that replay xnu's
+     compile records) turns off two warnings that upstream clang has and Apple clang does not; the builders compile
+     with -Werror.
+@@ -98,13 +98,25 @@ def linux_env(ctx):
+         if not path.exists():
+             raise Error(f'{path} missing; run "sudo scripts/linux/setup-toolchain.py {toolchain}"')
+     fakeroot = ctx.tree / '.cache/fakeroot'
++    profile = ctx.board.get('os', {})
++    arch = profile.get('arch', 'arm64')
++    deploy = profile.get('ios_version', '17.0')
++    extra = '-mllvm -disable-atexit-based-global-dtor-lowering'
++    if arch == 'arm64e':
++        # Preserve Clang's arm64e CPU defaults and enable the DIT register
++        # used by the SM8650 context-switch assembly.
++        if ctx.board['board']['name'] == 'tb321fu':
++            extra += ' -mcpu=apple-a12+dit -mllvm -arm64e-kernel-abi'
++        extra += (' -fptrauth-function-pointer-type-discrimination'
++                  ' -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1')
+     return {'PATH': os.pathsep.join([str(clt / 'bin'), str(toolchain / 'bin'), os.environ.get('PATH', '')]),
+-            'LC_ALL': 'C', 'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
++            'LC_ALL': 'C', 'HOST_CODESIGN': str(clt / 'bin/codesign'),
++            'CLT_PREFIX': str(clt), 'XCTOOLCHAIN_PREFIX': str(xctoolchain),
+             'XNU_TOOLCHAIN_BIN': f'{clt / "bin"} {xctoolchain / "bin"}',
+-            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',
++            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': deploy,
+             'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),
+-            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',
+-            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',
++            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': f'{arch}-apple-ios{deploy}',
++            'CROSS_EXTRA_FLAGS': extra,
+             'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}
+ 
+ 
+@@ -197,8 +209,19 @@ def build(ctx, modules):
+         generated.mkdir(parents=True, exist_ok=True)
+         env['UNIXNU_GENERATED_DIR'] = str(generated)
+     env['JOBS'] = str(ctx.jobs)
+-    record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+-    if not record.is_file():
++    obj = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
++    # A failed compile can write startup.o.json before its object or the link
++    # inputs exist. Retry the bootstrap in that case on this Linux target.
++    required = ['osfmk/DEVELOPMENT/startup.o.json']
++    if platform.system() == 'Linux' and ctx.board['board']['name'] == 'tb321fu':
++        required += ['osfmk/DEVELOPMENT/startup.o', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo',
++                     'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json', 'bsd/DEVELOPMENT/kern_exec.o',
++                     'bsd/DEVELOPMENT/kern_exec.o.json', 'osfmk/DEVELOPMENT/cswitch.o', 'link.filelist']
++
++    def bootstrap_ready():
++        return all((obj / name).is_file() for name in required)
++
++    if not bootstrap_ready():
+         # The archive builders and the boot progress layer read compile records of the XNU build, which only an earlier
+         # pass leaves behind. A first build from scratch therefore runs one pass without them; XNU_BOOTSTRAP makes it
+         # skip the archive checks and link without the archives, so it stops at the link and only the records are
+@@ -208,7 +231,7 @@ def build(ctx, modules):
+         try:
+             run(['bash', script], cwd=ctx.tree, env=subprocess_env, log_file=ctx.logs / 'kernel-bootstrap.log')
+         except Error:
+-            if not record.is_file():
++            if not bootstrap_ready():
+                 raise
+     # Revalidate the selected source and regenerate headers on every archive build.
+     # A pre-existing directory can belong to a different OS profile/revision.
