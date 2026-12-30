@@ -3,6 +3,7 @@
 # Source: PolCPP lab/kernel.sh, upstream.toml, and the BOE arm64e Linux workspace.
 """Prepare a separate pinned UniXNU kernel tree. Do not use it for the UEFI build."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -97,7 +98,15 @@ def main():
               and (target/name).is_file() and (target/name).resolve().is_relative_to(target),'Unexpected display file')
         shutil.copy2(src,target/name)
     check(git(target,'diff','HEAD')==git(g,'diff','HEAD'),'Display import mismatch')
-    print('Kernel sources prepared. Edit the copy inside UniXNU/drivers after this point.')
+    # git diff does not include the two new, untracked RC5 includes.
+    if json.loads((ws/'profile.json').read_text())['display'] == 'rc5':
+        for name in ('BoeFlip.h','BoeScan.inc'):
+            src, dst = g/name, target/name
+            check(src.is_file() and not src.is_symlink() and not dst.exists() and not dst.is_symlink(),
+                  'Unexpected RC5 include')
+            shutil.copyfile(src, dst)
+    runpy.run_path(str(common['HERE']/'check.py'))['check_kernel_copy'](ws)
+    print('Kernel sources prepared. Keep GopFramebuffer and UniXNU/drivers/GopFramebuffer in sync.')
     print('Keep this tree intact. Do not reset its submodules or apply the GOP series again.')
 
 

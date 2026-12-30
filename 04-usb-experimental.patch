@@ -1,9 +1,9 @@
 Source: PolCPP/unixnu-y700-gen3 @ 265d634c6de8aa8bb0a8d532add8c2372806d8cd
-BOE port changes, 2026-12-29. Preserve the SPDX notices of each file. See NOTICE.md.
+BOE port changes, 2026-12-30. Preserve the SPDX notices of each file. See NOTICE.md.
 Optional USB role, PM and completion changes. Includes APSL-2.0 source patches.
 
 diff --git a/package/usb/Tb321fuUsb.h b/package/usb/Tb321fuUsb.h
-index 1bb5403..cbde7c0 100644
+index 1bb5403..19d894a 100644
 --- a/package/usb/Tb321fuUsb.h
 +++ b/package/usb/Tb321fuUsb.h
 @@ -8,6 +8,22 @@
@@ -29,7 +29,7 @@ index 1bb5403..cbde7c0 100644
  // ---- the SMMU's identity map for the controller's stream: the first 64 GB of addresses but the first 2 (registers), 1 GB a word ----
  constexpr unsigned kMapWords = 64;
  constexpr uint64_t usbMapWord(unsigned gigabyte)
-@@ -31,6 +47,48 @@ inline uint32_t usbPortWrite(uint32_t atOperational, uint32_t value)
+@@ -31,6 +47,73 @@ inline uint32_t usbPortWrite(uint32_t atOperational, uint32_t value)
  }
  constexpr bool usbConnected(uint32_t portStatus) { return portStatus != UINT32_MAX && (portStatus & 1u); }
  
@@ -41,10 +41,18 @@ index 1bb5403..cbde7c0 100644
 +    static constexpr bool present(uint32_t port) {
 +        return usbConnected(port) && (port & (1u << 9)) && !(port & ((1u << 3) | (1u << 4) | (1u << 31)));
 +    }
-+    static constexpr bool waiting(uint32_t usb2, uint32_t usb3, uint32_t command, uint32_t status, bool live)
++    static constexpr bool healthy(uint32_t command, uint32_t status, bool live)
 +    {
 +        constexpr uint32_t blocked = (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
-+        return live && (present(usb2) || present(usb3)) && !(command & 0x383u) && (status & 1u) && !(status & blocked);
++        return live && !(command & 0x382u) && !(status & blocked);
++    }
++    static constexpr bool waiting(uint32_t usb2, uint32_t usb3, uint32_t command, uint32_t status, bool live)
++    {
++        return healthy(command,status,live) && !(command & 1u) && (status & 1u) && (present(usb2) || present(usb3));
++    }
++    static constexpr bool running(uint32_t usb2, uint32_t usb3, uint32_t command, uint32_t status, bool live)
++    {
++        return healthy(command,status,live) && (command & 1u) && !(status & 1u) && (present(usb2) || present(usb3));
 +    }
 +    bool step(uint32_t usb2, uint32_t usb3, uint32_t command, uint32_t status, bool live)
 +    {
@@ -63,7 +71,24 @@ index 1bb5403..cbde7c0 100644
 +// On the USB worker retry only that result, and never duplicate a successful vote.
 +struct UsbInitialPower {
 +    unsigned attempts = 0;
++    unsigned emptyPolls = 0, checks = 0;
 +    bool clamp = true, usable = true;
++    // A controller may need its first PM transition before it enables PP
++    // and reports CCS. Only the automatic USB 2 path may check UCSI again.
++    // Never treat an empty PORTSC as proof that a dock is connected.
++    bool recheck(uint32_t usb2, uint32_t usb3, uint32_t command, uint32_t status, bool eligible) {
++        constexpr unsigned unsafe = (1u<<3) | (1u<<4) | (1u<<31); // overcurrent, reset, warm reset
++        if (!UsbHostWake::healthy(command,status,eligible) || (command & 1u) || !(status & 1u) ||
++            ((usb2 | usb3) & unsafe) || usbConnected(usb3) || UsbHostWake::present(usb2) ||
++            !(clamp || usable) || attempts >= 4 || checks >= 4) {
++            emptyPolls = 0;
++            return false;
++        }
++        if (++emptyPolls < 2) return false;
++        emptyPolls = 0;
++        ++checks;
++        return true;
++    }
 +    bool begin(bool inPlane, bool waiting) {
 +        if (!inPlane || !waiting || !(clamp || usable) || attempts >= 4) return false;
 +        ++attempts;
@@ -78,7 +103,7 @@ index 1bb5403..cbde7c0 100644
  // ---- how long host mode stays ----
  struct HostStay {
      static constexpr uint32_t kFirstMs = 600000, kLaterMs = 5000;    // nothing plugged in for so long: the console gets the port back
-@@ -56,6 +114,72 @@ constexpr bool socketWantsHost(uint32_t status)
+@@ -56,6 +139,101 @@ constexpr bool socketWantsHost(uint32_t status)
  // A computer or a charger hangs on it (the two look the same here).
  constexpr bool socketHasSource(uint32_t status) { return (status & 1u << 19) && !(status & 1u << 20) && status >> 29 == 1; }
  
@@ -119,16 +144,45 @@ index 1bb5403..cbde7c0 100644
 +
 +// setIdleTimerPeriod queues an asynchronous request even for period zero.
 +// Remember successful registrations by registry ID, never by a stale pointer.
++// A nonzero count tracks a pending transition. Eight half-second polls
++// between successful requests follows the existing controller retry spacing.
 +struct UsbLivePorts {
 +    static constexpr unsigned capacity = 16;
++    static constexpr uint8_t retryTicks = 8;
 +    uint64_t ids[capacity] = {};
++    uint8_t pending[capacity] = {};
 +    unsigned count = 0;
-+    bool known(uint64_t id) const {
-+        for (unsigned i = 0; i < count; ++i) if (ids[i] == id) return true;
-+        return false;
++    unsigned indexOf(uint64_t id) const {
++        for (unsigned i = 0; i < count; ++i) if (ids[i] == id) return i;
++        return capacity;
 +    }
-+    void remember(uint64_t id) {
-+        if (id && count < capacity && !known(id)) ids[count++] = id;
++    bool known(uint64_t id) const { return indexOf(id) < capacity; }
++    void remember(uint64_t id, uint8_t ticks = 0) {
++        if (!id || count == capacity || known(id)) return;
++        ids[count] = id;
++        pending[count++] = ticks;
++    }
++};
++
++// A sleeping hub or HID device can have a fully powered upstream port.
++// Track the registry entry across scans, never a borrowed object. One
++// initial request and one retry after four seconds per continuous sleep.
++struct UsbChildren {
++    struct Item { uint64_t id; uint8_t age; };
++    static constexpr unsigned capacity = 16;
++    Item items[capacity] = {};
++    unsigned count = 0;
++    bool due(uint64_t id, const UsbChildren &prior) {
++        if (!id || count == capacity) return false;
++        for (unsigned i=0; i<count; ++i) if (items[i].id == id) return false;
++        uint8_t age = 1;
++        for (unsigned i=0; i<prior.count; ++i) if (prior.items[i].id == id) {
++            age = prior.items[i].age;
++            if (age < 11) ++age;
++            break;
++        }
++        items[count++] = {id,age};
++        return age == 2 || age == 10;
 +    }
 +};
 +
@@ -151,21 +205,30 @@ index 1bb5403..cbde7c0 100644
  // The console's side of the cable can come out of host mode or sleep deaf: a computer is there, but not one frame number arrives. Then its USB
  // side starts afresh, after 6, 12 and 24 s; no more until the computer was heard or the cable was out (a charger never says a word).
  struct ConsoleCare {
-@@ -120,7 +244,8 @@ extern "C" const char *tb321fu_usb_console_lend(uint32_t *bank);
+@@ -120,7 +298,9 @@ extern "C" const char *tb321fu_usb_console_lend(uint32_t *bank);
  extern "C" const char *tb321fu_usb_console_return(void);
  // Tb321fuUsbHost.cpp
  enum class Fast { No, Yes, Turned };                         // USB 3 as well; Turned: with the plug's side taken the other way
 -const char *usbHostEnter(bool bare, Fast fast);
 +const char *usbHostEnter(bool bare, Fast fast, bool automatic);
 +bool usbConfirmAccessory(void);
++bool usbRecheckDock(void);
  const char *usbHostLeave(void);
  bool usbHostConnected(void);
  void usbHostTick(void);
 diff --git a/package/usb/Tb321fuUsbHost.cpp b/package/usb/Tb321fuUsbHost.cpp
-index cbeec81..e2dce0e 100644
+index cbeec81..203f3b1 100644
 --- a/package/usb/Tb321fuUsbHost.cpp
 +++ b/package/usb/Tb321fuUsbHost.cpp
-@@ -54,6 +54,15 @@ alignas(4096) uint64_t gMap[512];
+@@ -16,6 +16,7 @@
+ #include <kern/thread.h>
+ #include <libkern/OSKextLib.h>
+ #include <libkern/c++/OSMetaClass.h>
++#include <libkern/c++/OSNumber.h>
+ #include <mach/kmod.h>
+ #include <ptrauth.h>
+ #include <string.h>
+@@ -54,6 +55,18 @@ alignas(4096) uint64_t gMap[512];
  uint32_t gOperational, gRuntime;                             // offsets of the xHCI register groups
  IOService *gHost;                                            // the running AppleUSBXHCI
  IOPMDriverAssertionID gAwake;
@@ -173,6 +236,9 @@ index cbeec81..e2dce0e 100644
 +UsbInitialPower gInitialPower;
 +uint32_t gPortsSeen, gPortsOn, gCommandWrites, gRunWrites;
 +UsbLivePorts gLivePorts;
++UsbChildren gSleeping;
++bool gAutomaticUsb2;
++unsigned gDockRequests;
 +struct PowerSample {
 +    uint32_t parent, actual, desired, clients, on, cmd, sts, vote, usable;
 +};
@@ -181,7 +247,7 @@ index cbeec81..e2dce0e 100644
  
  // ---- the nub AppleUSBXHCI sits on: its registers and its interrupts ----
  struct Source {
-@@ -127,6 +136,51 @@ void poller(void *, wait_result_t)
+@@ -127,6 +140,51 @@ void poller(void *, wait_result_t)
  class Tb321fuUsbNub : public IOService {
      OSDeclareDefaultStructors(Tb321fuUsbNub)
  public:
@@ -233,7 +299,7 @@ index cbeec81..e2dce0e 100644
      static void give(void *object) { OSObject::operator delete(object, tb321fu_xhci::kSize); }
      static bool good(int source) { return source >= 0 && static_cast<unsigned>(source) < kSources; }
      IOReturn getInterruptType(int source, int *type) override
-@@ -218,7 +272,14 @@ void xhciWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
+@@ -218,7 +276,14 @@ void xhciWrite32(void *, uint64_t base, uint32_t offset, uint32_t value)
  {
      const uint64_t at = base + offset, page = at & ~0xfffull;
      if (!gPortPage && (kvtophys(at) & ~0xfffull) == kController) gPortPage = page;
@@ -249,7 +315,7 @@ index cbeec81..e2dce0e 100644
      *reinterpret_cast<volatile uint32_t *>(at) = value;
      __asm__ volatile("dsb sy" ::: "memory");
  }
-@@ -237,15 +298,15 @@ const char *makeClass(void)
+@@ -237,15 +302,15 @@ const char *makeClass(void)
      const OSSymbol *name = OSSymbol::withCString("AppleUSBXHCI");
      const OSMetaClass *apple = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
      OSSafeReleaseNULL(name);
@@ -269,7 +335,7 @@ index cbeec81..e2dce0e 100644
          gTable[i] = slotSigned(gApple[i], &gTable[i], i);
      }
      const struct { unsigned slot; const void *function; } own[] = {
-@@ -288,7 +349,7 @@ bool bankDrop(void)
+@@ -288,7 +353,7 @@ bool bankDrop(void)
  const char *mapOn(void)
  {
      gBankControl = gMmu.read(gBank + kCbControl);
@@ -278,7 +344,7 @@ index cbeec81..e2dce0e 100644
      for (unsigned i = 0; i < sizeof(kKept) / sizeof(kKept[0]); ++i) gBankKept[i] = gMmu.read(gBank + kKept[i]);
      for (unsigned i = 0; i < kMapWords; ++i) gMap[i] = usbMapWord(i);
      for (uintptr_t line = reinterpret_cast<uintptr_t>(gMap); line < reinterpret_cast<uintptr_t>(gMap) + sizeof(gMap); line += 64) {
-@@ -307,10 +368,10 @@ const char *mapOn(void)
+@@ -307,10 +372,10 @@ const char *mapOn(void)
      gMmu.write(gBank + kCbTable1 + 4, asid << 16);
      gMmu.write(gBank + kCbAttr0, 0xff);                       // attribute 0: normal memory, write back
      gMmu.write(gBank + kCbAttr1, 0);
@@ -291,7 +357,7 @@ index cbeec81..e2dce0e 100644
  }
  bool mapOff(void)
  {
-@@ -361,7 +422,7 @@ const char *coreToHost(Fast fast)
+@@ -361,7 +426,7 @@ const char *coreToHost(Fast fast)
      coreWords();
      usb3Words();
      IOSleep(20);
@@ -300,7 +366,7 @@ index cbeec81..e2dce0e 100644
      const uint32_t operational = gRegs.read(0) & 0xff, runtime = gRegs.read(0x18) & ~0x1fu;
      if (gRegs.read(0) == UINT32_MAX || operational < 0x20 || (operational & 3) || runtime < 0x400 || runtime > 0x7000) return "no xHCI registers";
      gOperational = operational;
-@@ -398,6 +459,12 @@ void serving(bool on)
+@@ -398,6 +463,14 @@ void serving(bool on)
  {
      if (on) {
          gIdle = gStorm = gLine = gWoken = 0;
@@ -310,10 +376,12 @@ index cbeec81..e2dce0e 100644
 +        gConnectedSample = false;
 +        gPortsSeen = gPortsOn = gCommandWrites = gRunWrites = 0;
 +        gLivePorts = {};
++        gSleeping = {};
++        gDockRequests = 0;
          gPortPage = 0;
          for (Source &s : gSources) s.count = 0;
          __atomic_store_n(&gServing, 1u, __ATOMIC_SEQ_CST);
-@@ -417,14 +484,28 @@ bool makeNub(void)
+@@ -417,14 +490,28 @@ bool makeNub(void)
      OSArray *ranges = range ? OSArray::withObjects(&member, 1) : nullptr;
      const uint32_t zero = 0;
      OSData *bus = OSData::withBytes(&zero, sizeof(zero));
@@ -346,7 +414,7 @@ index cbeec81..e2dce0e 100644
      OSSafeReleaseNULL(bus);
      OSSafeReleaseNULL(ranges);
      OSSafeReleaseNULL(range);
-@@ -435,10 +516,10 @@ const char *undo(const char *why)
+@@ -435,10 +522,10 @@ const char *undo(const char *why)
  {
      serving(false);
      const char *stuck = coreBack();
@@ -359,7 +427,7 @@ index cbeec81..e2dce0e 100644
          return stuck;
      }
      printf("tb321fu usb-host: %s, the console has the port again\n", why);
-@@ -448,9 +529,9 @@ bool gStuck;
+@@ -448,9 +535,9 @@ bool gStuck;
  }  // namespace
  
  // null: macOS drives the port. Otherwise the reason, and the console has it again (or, after "off until the next start", nobody).
@@ -371,7 +439,7 @@ index cbeec81..e2dce0e 100644
      const char *why = makeClass();
      if (!why && (!gRegs.open(kController, 0x100000) || !gMmu.open(kSmmu, 0x100000))) why = "no registers";
      if (!why && !makeNub()) why = "no nub";
-@@ -461,11 +542,13 @@ const char *usbHostEnter(bool bare, Fast fast)
+@@ -461,27 +548,33 @@ const char *usbHostEnter(bool bare, Fast fast)
          thread_deallocate(thread);
          polling = true;
      }
@@ -386,7 +454,12 @@ index cbeec81..e2dce0e 100644
      if (!why) why = coreToHost(fast);
      if (!why && bare) {
          gBare = true;
-@@ -477,11 +560,14 @@ const char *usbHostEnter(bool bare, Fast fast)
+         return nullptr;
+     }
+     if (!why) {
++        gAutomaticUsb2 = automatic && fast == Fast::No;
+         serving(true);
+         if (!gAttached) {
              uint32_t flags = 0;
              uint64_t route = 0;
              gAttached = armcpu_spi_attach(kIntid, false, lineIrq, nullptr, &flags, &route) == 0;
@@ -403,7 +476,7 @@ index cbeec81..e2dce0e 100644
              else host->detach(gNub);
          }
          if (!gHost) {
-@@ -505,7 +591,7 @@ const char *usbHostLeave(void)
+@@ -505,7 +598,7 @@ const char *usbHostLeave(void)
  {
      if (gBare) {
          gBare = false;
@@ -412,7 +485,7 @@ index cbeec81..e2dce0e 100644
          gStuck = stuck != nullptr;
          return stuck;
      }
-@@ -518,7 +604,7 @@ const char *usbHostLeave(void)
+@@ -518,7 +611,7 @@ const char *usbHostLeave(void)
      for (unsigned waited = 0; !gHost->isInactive() || gHost->getBusyState() || gHost->getProvider(); waited += 10) {
          if (waited >= 10000) {
              gStuck = true;   // still running on its registers: leave everything as it is
@@ -421,7 +494,59 @@ index cbeec81..e2dce0e 100644
          }
          IOSleep(10);
      }
-@@ -537,20 +623,77 @@ bool usbHostConnected(void)
+@@ -534,23 +627,168 @@ bool usbHostConnected(void)
+     return (gHost || gBare) && gOperational && (usbConnected(gRegs.read(gOperational + kPortBase)) || usbConnected(gRegs.read(gOperational + kPortBase + 16)));
+ }
+ 
++// Use USB class descriptors only. Do not count the virtual camera or
++// touch and Bluetooth HID services. Hold a reference across property reads.
++static unsigned usbClass(IOService *device, const char *key)
++{
++    OSObject *value = device->copyProperty(key);
++    OSNumber *number = OSDynamicCast(OSNumber, value);
++    const unsigned result = number ? number->unsigned32BitValue() : ~0u;
++    OSSafeReleaseNULL(value);
++    return result;
++}
++
++static unsigned usbInputOrHub(IOService *device)
++{
++    const unsigned kind = usbClass(device, "bDeviceClass");
++    if (kind == 3 || kind == 9) return kind;
++    if (kind != 0 && kind != 239) return 0; // per-interface or composite
++    OSIterator *children = device->getChildIterator(gIOServicePlane);
++    unsigned result = 0;
++    while (OSObject *child = children ? children->getNextObject() : nullptr) {
++        IOService *iface = OSDynamicCast(IOService, child);
++        if (!iface || iface->isInactive() || !iface->metaCast("IOUSBHostInterface") || iface->getProvider() != device) continue;
++        const unsigned n = usbClass(iface, "bInterfaceClass");
++        if (n == 3 || n == 9) { result = n; break; }
++    }
++    OSSafeReleaseNULL(children);
++    return result;
++}
++
++// The device below a powered port has its own PM state. Ask IOKit to
++// complete its normal transition, without calling a driver callback by hand.
++static void usbDockTick(IOService *port, UsbChildren &sleeping)
++{
++    OSIterator *children = port->getChildIterator(gIOServicePlane);
++    while (OSObject *child = children ? children->getNextObject() : nullptr) {
++        IOService *dev = OSDynamicCast(IOService, child);
++        if (!dev || dev->isInactive() || !dev->metaCast("IOUSBHostDevice") ||
++            dev->getProvider() != port || !dev->inPlane(gIOPowerPlane) ||
++            dev->getPowerState() >= 2 || (dev->currentCapability() & kIOPMDeviceUsable)) continue;
++        const unsigned kind = usbInputOrHub(dev);
++        if (!kind || !sleeping.due(dev->getRegistryEntryID(), gSleeping)) continue;
++        if (port->isInactive() || dev->isInactive() || gHost->isInactive() || gStorm || !gMapped ||
++            port->getPowerState() != 3 || dev->getProvider() != port || !dev->inPlane(gIOPowerPlane) ||
++            dev->getPowerState() >= 2 || (dev->currentCapability() & kIOPMDeviceUsable)) continue;
++        const IOReturn request = dev->makeUsable();
++        printf("tb321fu usb-host: dock class %u request %u result %#x\n", kind, ++gDockRequests, unsigned(request));
++    }
++    OSSafeReleaseNULL(children);
++}
++
  // Every half second in host mode: a port that sleeps does not wake here, so macOS's port objects are kept on.
  void usbHostTick(void)
  {
@@ -433,16 +558,37 @@ index cbeec81..e2dce0e 100644
 +    uint32_t ports[2] = {};
 +    usbHostPorts(ports);
 +    const uint32_t cmd = gRegs.read(gOperational + kUsbCommand), sts = gRegs.read(gOperational + kUsbStatus);
-+    const bool safe = gMapped && !(gMmu.read(gBank + kCbFault) & 0xc00001fe) && !gStorm;
-+    if (gInitialPower.begin(gHost->inPlane(gIOPowerPlane), UsbHostWake::waiting(ports[0], ports[1], cmd, sts, safe))) {
++    const bool inPlane = gHost->inPlane(gIOPowerPlane);
++    bool safe = inPlane && gMapped && !(gMmu.read(gBank + kCbFault) & 0xc00001fe) && !gStorm;
++    bool bootstrap = false;
++    if (gInitialPower.recheck(ports[0], ports[1], cmd, sts, safe && gAutomaticUsb2)) {
++        const bool attached = usbRecheckDock();
++        // A DSP query may sleep. A changed register or PM state vetoes
++        // this initial request. No change to the three normal wake votes.
++        uint32_t after[2] = {};
++        usbHostPorts(after);
++        safe = attached && !gHost->isInactive() && gHost->getProvider() == gNub && gHost->inPlane(gIOPowerPlane) &&
++            gMapped && !gStorm && !(gMmu.read(gBank + kCbFault) & 0xc00001fe) &&
++            ports[0] == after[0] && ports[1] == after[1] &&
++            cmd == gRegs.read(gOperational + kUsbCommand) && sts == gRegs.read(gOperational + kUsbStatus);
++        bootstrap = safe;
++        printf("tb321fu usb-host: bootstrap %u attached %u ready %u\n", gInitialPower.checks, unsigned(attached), unsigned(safe));
++        if (!safe) { gSleeping = {}; return; }
++    }
++    bool deferred = false;
++    if (gInitialPower.begin(inPlane, bootstrap || UsbHostWake::waiting(ports[0], ports[1], cmd, sts, safe))) {
 +        const unsigned mask = unsigned(gInitialPower.clamp) | unsigned(gInitialPower.usable) << 1;
 +        const IOReturn clamp = gInitialPower.clamp ? gHost->temporaryPowerClampOn() : kIOReturnSuccess;
 +        const IOReturn usable = gInitialPower.usable ? gHost->makeUsable() : kIOReturnSuccess;
 +        gInitialPower.finish(clamp == kIOPMNotYetInitialized, usable == kIOPMNotYetInitialized);
++        deferred = gInitialPower.clamp || gInitialPower.usable;
 +        printf("tb321fu usb-host: deferred PM %u mask %u clamp %#x usable %#x\n",
 +               gInitialPower.attempts, mask, unsigned(clamp), unsigned(usable));
 +    }
-+    if (gWake.step(ports[0], ports[1], cmd, sts, safe)) {
++    // A PM queue that cannot yet accept requests must not use up the
++    // three controller wakes before the first usable power-plane tick.
++    const bool ready = safe && !deferred;
++    if (gWake.step(ports[0], ports[1], cmd, sts, ready)) {
 +        const unsigned state = gHost->getPowerState(), desired = gHost->getDesiredPowerState();
 +        const IOReturn vote = gHost->changePowerStateTo(3);
 +        const IOReturn device = gHost->makeUsable();
@@ -455,6 +601,9 @@ index cbeec81..e2dce0e 100644
 +    // The keyboard and mouse behind a dock use its downstream ports.
 +    // Check the ancestry of every match, including those published by a hub.
 +    UsbLivePorts live;
++    UsbChildren sleeping;
++    const bool checkDock = gAutomaticUsb2 && UsbHostWake::running(ports[0], ports[1], cmd, sts, ready) &&
++        gHost->getPowerState() == 3;
 +    static const char *const kKinds[] = {"AppleUSB20XHCIPort", "AppleUSB30XHCIPort", "AppleUSB20HubPort", "AppleUSB30HubPort"};
      for (const char *kind : kKinds) {
 -    OSDictionary *match = IOService::serviceMatching(kind);
@@ -465,6 +614,9 @@ index cbeec81..e2dce0e 100644
 -        (void)port->setIdleTimerPeriod(0);
 -        (void)port->changePowerStateTo(3);
 -        (void)port->changePowerStateToPriv(3);
+-    }
+-    OSSafeReleaseNULL(ports);
+-    OSSafeReleaseNULL(match);
 +        OSDictionary *match = IOService::serviceMatching(kind);
 +        OSIterator *found = match ? IOService::getMatchingServices(match) : nullptr;
 +        while (OSObject *object = found ? found->getNextObject() : nullptr) {
@@ -483,22 +635,35 @@ index cbeec81..e2dce0e 100644
 +            ++gPortsSeen;
 +            const bool on = port->getPowerState() == 3;
 +            if (on) ++gPortsOn;
-+            if (!safe || !port->inPlane(gIOPowerPlane) || gHost->isInactive()) continue;
++            if (!ready || !port->inPlane(gIOPowerPlane) || gHost->isInactive()) continue;
 +            const uint64_t id = port->getRegistryEntryID();
 +            if (!id || live.known(id)) continue;
-+            // Like TB710FU, cancel idle even on a newly published port already
-+            // at state 3. Retry failed submissions and ports that went idle.
-+            if ((on && gLivePorts.known(id)) || port->setIdleTimerPeriod(0) == kIOReturnSuccess) live.remember(id);
-+            if (on || port->isInactive()) continue;
-+            (void)port->changePowerStateTo(3);
-+            (void)port->changePowerStateToPriv(3);
++            if (on && checkDock) usbDockTick(port, sleeping);
++            // Never leave asynchronous duplicates queued on a slow hub.
++            // Forget the delay on a new port, a completed transition or failure.
++            const unsigned prev = gLivePorts.indexOf(id);
++            const uint8_t pending = prev < UsbLivePorts::capacity ? gLivePorts.pending[prev] : 0;
++            if (!on && pending > 1) {
++                live.remember(id, pending - 1);
++                continue;
++            }
++            const bool idle = (prev < UsbLivePorts::capacity && (on || pending)) ||
++                              port->setIdleTimerPeriod(0) == kIOReturnSuccess;
++            if (port->isInactive()) continue;
++            if (on) {
++                if (idle) live.remember(id);
++                continue;
++            }
++            const IOReturn vote = port->changePowerStateTo(3);
++            const IOReturn priv = port->changePowerStateToPriv(3);
++            if (idle && vote == kIOReturnSuccess && priv == kIOReturnSuccess)
++                live.remember(id, UsbLivePorts::retryTicks);
 +        }
 +        OSSafeReleaseNULL(found);
 +        OSSafeReleaseNULL(match);
-     }
--    OSSafeReleaseNULL(ports);
--    OSSafeReleaseNULL(match);
++    }
 +    gLivePorts = live;
++    gSleeping = sleeping;
 +    if (UsbHostWake::present(ports[0]) || UsbHostWake::present(ports[1])) {
 +        gConnectedSample = true;
 +        gLastConnected.parent = unsigned(gNub->getPowerState());
@@ -511,7 +676,7 @@ index cbeec81..e2dce0e 100644
      }
  }
  
-@@ -563,6 +706,21 @@ void usbHostPorts(uint32_t ports[2])
+@@ -563,6 +801,21 @@ void usbHostPorts(uint32_t ports[2])
  void usbHostReport(void)
  {
      if (!(gHost || gBare) || !gOperational) return;
@@ -534,7 +699,7 @@ index cbeec81..e2dce0e 100644
             gRegs.read(gOperational + kUsbCommand), gRegs.read(gOperational + kUsbStatus), gLine, gStorm ? " (shut: not ours)" : "", gSources[0].count,
             gSources[1].count, gSources[2].count, gMmu.read(gBank + kCbFault) & 0xc00001fe);
 diff --git a/package/usb/Tb321fuUsbWake.cpp b/package/usb/Tb321fuUsbWake.cpp
-index 19051e6..fbd36a6 100644
+index 19051e6..75886dc 100644
 --- a/package/usb/Tb321fuUsbWake.cpp
 +++ b/package/usb/Tb321fuUsbWake.cpp
 @@ -9,6 +9,7 @@
@@ -578,11 +743,75 @@ index 19051e6..fbd36a6 100644
          const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
          for (unsigned w = 0; w < m; ++w) rsc.write(kTcsAt + writes[w].offset, writes[w].value);
          printf("tb321fu usb: supply %s %u mV: %s\n", rails[i].name, rails[i].millivolts, why ? why : "voted on");
-@@ -204,13 +205,13 @@ const char *wake(bool rails)
+@@ -198,19 +199,76 @@ void sleepAgain(void)
+     gGcc.change(kRateCommand, 2, 0);
+     gGcc.change(kDomain, 0, 1);
+ }
++
++// BOE 0021, boot from storage: all five GCC branches were on, but
++// USB2_CLKREF was off and the eUSB2 PHY was held in reset. In this state
++// DCTL.CSFTRST never cleared. Keep the live domain and rate votes intact.
++// Register definitions: tb321fu-usb-console.patch and the normal wake below.
++const char *openPoweredUsb()
++{
++    // A further page of __TEXT would overlap retained drivers in the BOE
++    // fileset. Keep these diagnostics with the other read-only data, as
++    // in WifiAwdlCore.h. No pointers or new sections in the final kernel.
++#if defined(__APPLE__)
++#define TB_USB_PHY_CONST __attribute__((section("__DATA_CONST,__const")))
++#else
++#define TB_USB_PHY_CONST
++#endif
++    static const char unavailable[] TB_USB_PHY_CONST = "USB PHY state unavailable";
++    static const char active[] TB_USB_PHY_CONST = "USB PHY recovery needs a halted device";
++    static const char resume[] TB_USB_PHY_CONST = "tb321fu usb: phy resume ref %u reset %u pending %u\n";
++    static const char clockTimeout[] TB_USB_PHY_CONST = "USB2 reference clock timeout";
++    static const char changed[] TB_USB_PHY_CONST = "USB PHY recovery state changed";
++    static const char resetTimeout[] TB_USB_PHY_CONST = "USB2 PHY reset timeout";
++    static const char ready[] TB_USB_PHY_CONST = "tb321fu usb: phy ready ref %u reset %u cleared %u\n";
++    static const char pending[] TB_USB_PHY_CONST = "pending device reset did not clear";
++#undef TB_USB_PHY_CONST
++    constexpr uint32_t idReg = 0xc120, control = 0xc110, device = 0xc704, status = 0xc70c;
++    constexpr uint32_t runningBit = 1u << 31, resetBit = 1u << 30, haltedBit = 1u << 22;
++    const uint32_t ref = gTcsr.read(kClockRef), phy = gPhyReset.read(0);
++    if (ref == UINT32_MAX || phy == UINT32_MAX) return unavailable;
++    if ((ref & 1) && !(phy & 1)) return tb321fu_usb_console_open();
++    const uint32_t id = gCore.read(idReg) >> 16;
++    if (id != 0x3331 && id != 0x5533 && id != 0x3332) return "no controller answers";
++    const uint32_t role = gCore.read(control), dctl = gCore.read(device), dsts = gCore.read(status);
++    if ((role & (3u << 12)) != (2u << 12) || (dctl & runningBit) || dsts == UINT32_MAX ||
++        !(dsts & haltedBit) || (gGcc.read(kReset) & 1) || tb321fu_usb_console_state() != 1)
++        return active;
++    printf(resume, ref & 1, phy & 1, unsigned((dctl & resetBit) != 0));
++    if (!(ref & 1)) gTcsr.change(kClockRef, 0, 1);
++    if (!gTcsr.wait(kClockRef, 1, 1, 1000) || gTcsr.read(kClockRef) == UINT32_MAX) return clockTimeout;
++    IODelay(200);
++    if (!powered() || !allRunning() || tb321fu_usb_console_state() != 1 ||
++        (gCore.read(device) & runningBit) || (gCore.read(control) & (3u << 12)) != (2u << 12))
++        return changed;
++    if (!(phy & 1)) gPhyReset.change(0, 0, 1);
++    IODelay(200);
++    gPhyReset.change(0, 1, 0);
++    if (!gPhyReset.wait(0, 1, 0, 1000)) return resetTimeout;
++    IODelay(200);
++    phyStart();
++    // The role and rate were already set by the boot loader. As in wake(),
++    // disable automatic clock gating before the console resets its endpoints.
++    gCore.change(control, 0, 1);
++    const bool cleared = gCore.wait(device, resetBit, 0, 250000);
++    printf(ready, gTcsr.read(kClockRef) & 1, gPhyReset.read(0) & 1, unsigned(cleared));
++    if (!cleared) return pending;
++    return tb321fu_usb_console_open();
++}
++
+ const char *wake(bool rails)
+ {
+     const uint32_t console = tb321fu_usb_console_state();
      if (console == 0) return "usb-console=1 is missing";
      if (console != 1) return "the port is awake already";
-     if (powered() && allRunning()) return tb321fu_usb_console_open();
+-    if (powered() && allRunning()) return tb321fu_usb_console_open();
 -    if (gGcc.read(kDomain) == UINT32_MAX || gGcc.read(kDomain) == 0) return "the clock controller does not answer";
++    if (powered() && allRunning()) return openPoweredUsb();
 +    if (gGcc.read(kDomain) == UINT32_MAX || gGcc.read(kDomain) == 0) return "clock unavailable";
      if (rails) if (const char *why = vote(kRails, 4, false)) return why;
      gTcsr.change(kClockRef, 0, 1);
@@ -594,7 +823,7 @@ index 19051e6..fbd36a6 100644
      }
      gGcc.change(kReset, 0, 1);                               // the core and its registers start from nothing
      IODelay(200);
-@@ -221,7 +222,7 @@ const char *wake(bool rails)
+@@ -221,7 +279,7 @@ const char *wake(bool rails)
      gGcc.change(kRateCommand, 0, 1);
      if (!gGcc.wait(kRateCommand, 1, 0, 1000)) {
          sleepAgain();
@@ -603,7 +832,7 @@ index 19051e6..fbd36a6 100644
      }
      for (const Branch &b : kBranches) {
          gGcc.change(b.at, 0, 1);
-@@ -271,31 +272,40 @@ bool computerThere(void)
+@@ -271,34 +329,61 @@ bool computerThere(void)
      return (gCore.read(0xc70c) >> 3 & 0x3fff) != before;
  }
  bool gSource;                                                // a computer or a charger, as of the last question
@@ -633,6 +862,7 @@ index 19051e6..fbd36a6 100644
 -    static uint32_t quiet, attention;
 +    static uint32_t quiet, attention = 4;
 +    static UsbConsoleWake cold;
++    static unsigned dockPending, dockTries;
      static const char *refused;
      if (!__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED)) return false;
      if (tb321fu_socket_news()) attention = 4;                // the partner is known only a moment after the plug
@@ -642,6 +872,8 @@ index 19051e6..fbd36a6 100644
 -    if (!accessory()) { refused = nullptr; return false; }
 +    const UsbPeers p = peers();
 +    const unsigned state = tb321fu_usb_console_state();
++    if (p.answered == 3 && !p.occupied) dockTries = 0;
++    if (state != 1 || !p.accessory()) dockPending = 0;
 +    if (cold.observe(p, state)) {
 +        const char *why = windows() ? wake(false) : "no registers";
 +        printf("tb321fu usb: cold %u result %u state %u\n", cold.tries, unsigned(why != nullptr), tb321fu_usb_console_state());
@@ -649,11 +881,29 @@ index 19051e6..fbd36a6 100644
 +    }
 +    if (cold.samples && !attention) attention = 1;
 +    if (!p.accessory() || (state != 1 && state != 2)) { refused = nullptr; return false; }
++    // A failed cold open used to retry the soft reset every second. Require
++    // two consistent observations and bound attempts until an actual unplug.
++    if (state == 1) {
++        if (dockTries >= 2) return false;
++        if (dockPending != p.occupied) {
++            dockPending = p.occupied;
++            if (!attention) attention = 1;
++            return false;
++        }
++        dockPending = 0;
++        ++dockTries;
++    }
 +    gAccessorySocket = p.occupied;
      const char *why = windows() ? nullptr : "no registers";
      if (!why && computerThere()) why = "a computer uses the cable";
      if (!why && tb321fu_usb_console_state() == 1) why = wake(false);     // a start without a computer leaves the controller off
-@@ -316,13 +326,17 @@ void consoleCare(void)   // every second while the console has the port
++    if (!why || why != refused)
++        printf("tb321fu usb: accessory socket %u console %u after %u refused %u\n",
++               gAccessorySocket, state, tb321fu_usb_console_state(), unsigned(why != nullptr));
+     if (why && why != refused) printf("tb321fu usb: an accessory, but %s\n", why);
+     refused = why;
+     return !why;
+@@ -316,13 +401,17 @@ void consoleCare(void)   // every second while the console has the port
          const char *back = tb321fu_usb_console_return();
          if (!why) why = back;
      }
@@ -672,7 +922,7 @@ index 19051e6..fbd36a6 100644
      bool host = false, plugged = false, own = false, ever = false;
      int32_t next = 0;                                        // the way to try after one that brought no device
      uint32_t ticks = 0, seen[2] = {};
-@@ -344,20 +358,21 @@ void worker(void *, wait_result_t)
+@@ -344,20 +433,21 @@ void worker(void *, wait_result_t)
              const bool now = wantsHost();
              if (!now) consoleCare();
              IOLockLock(gLock);
@@ -696,7 +946,7 @@ index 19051e6..fbd36a6 100644
              plugged = ever = false;
              ticks = 0;
              if (!host) {
-@@ -380,9 +395,12 @@ void worker(void *, wait_result_t)
+@@ -380,9 +470,12 @@ void worker(void *, wait_result_t)
              printf("tb321fu usb: %s\n", connected ? "something is plugged in" : "unplugged");
              usbHostReport();
          }
@@ -711,7 +961,7 @@ index 19051e6..fbd36a6 100644
          // It hangs there and says nothing: once more with the plug's side the other way, then as a USB 2 port, where it stays.
          if (own && !ever && !gone && ticks == 40 && asked == as && as != UsbSlow) {
              usbHostReport();
-@@ -400,6 +418,16 @@ void worker(void *, wait_result_t)
+@@ -400,6 +493,28 @@ void worker(void *, wait_result_t)
  }
  }  // namespace
  
@@ -723,6 +973,18 @@ index 19051e6..fbd36a6 100644
 +    return p.accessory() && p.occupied == gAccessorySocket &&
 +        __atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) &&
 +        tb321fu_usb_console_state() == 2 && !computerThere();
++}
++
++// Once lent, there is no console frame counter. A second look through
++// both UCSI connectors must still name the same single powered accessory.
++bool usbRecheckDock(void)
++{
++    if (tb321fu_usb_console_state() != 3 || !__atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) ||
++        __atomic_load_n(&tb321fu_usb_mode, __ATOMIC_RELAXED) != UsbSlow) return false;
++    const UsbPeers p = peers();
++    return p.accessory() && p.occupied == gAccessorySocket &&
++        __atomic_load_n(&tb321fu_usb_auto, __ATOMIC_RELAXED) && tb321fu_usb_console_state() == 3 &&
++        __atomic_load_n(&tb321fu_usb_mode, __ATOMIC_RELAXED) == UsbSlow;
 +}
 +
  // The fast PHY's supplies: asked for once, and kept, because others may use them too.
@@ -773,32 +1035,52 @@ index 0000000..5a4973a
 + 		void *  ptr2;
 diff --git a/patches/xnu-12377/tb321fu-boe-usb-workloop.patch b/patches/xnu-12377/tb321fu-boe-usb-workloop.patch
 new file mode 100644
-index 0000000..89b6841
+index 0000000..31e7781
 --- /dev/null
 +++ b/patches/xnu-12377/tb321fu-boe-usb-workloop.patch
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,102 @@
 +SPDX-License-Identifier: APSL-2.0
 +Source: apple-oss-distributions/xnu 12377, IOKit PM and interrupt sources.
 +Modified 2026-12-29 for TB321FU arm64e on the Linux cross compiler.
 +The two checkForWork comparisons share the same virtual dispatch thunk.
 +Use the explicit active bit for the PM queues and this board's USB events.
 +Keep the standard event loop, power transitions and acknowledgement order.
++0021: include downstream USB notifications and hub/interrupter IRQ owners.
 +
 +--- a/iokit/Kernel/IOServicePM.cpp
 ++++ b/iokit/Kernel/IOServicePM.cpp
-+@@ -1339,6 +1339,11 @@
++@@ -1338,7 +1338,30 @@
++ 
 + 		root = getPlatform()->getProvider();
 + 		assert(root);
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++		// These member pointers compare equal even for overrides. Preserve
+++		// initial notifications for hub, interface and HID drivers below
+++		// this physical controller. Exclude the virtual USB webcam.
+++		bool tbUsbNode = false;
+++		if (powerDriver == this && (metaCast("IOUSBHostDevice") || metaCast("IOUSBHostInterface") ||
+++		    metaCast("AppleUSBHub") || metaCast("IOUSBHostHIDDevice"))) {
+++			IORegistryEntry *ancestor = copyParentEntry(gIOServicePlane);
+++			for (unsigned depth = 0; ancestor && depth < 16; ++depth) {
+++				if (ancestor->metaCast("Tb321fuUsbXhci")) {
+++					tbUsbNode = true;
+++					break;
+++				}
+++				IORegistryEntry *parent = ancestor->copyParentEntry(gIOServicePlane);
+++				ancestor->release();
+++				ancestor = parent;
+++			}
+++			OSSafeReleaseNULL(ancestor);
+++		}
+++#endif
 + 		if (!root ||
 ++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
-++		    // As for powerChangeDone, the member pointers identify thunks.
-++		    // Enrol xHCI and port overrides before the first state notification.
-++		    (powerDriver == this && (metaCast("Tb321fuUsbXhci") || metaCast("AppleUSBHostPort"))) ||
+++		    tbUsbNode || (powerDriver == this && (metaCast("Tb321fuUsbXhci") || metaCast("AppleUSBHostPort"))) ||
 ++#endif
 + 		    ((OSMemberFunctionCast(void (*)(void),
 + 		    root, &IOService::powerStateDidChangeTo)) !=
 + 		    ((OSMemberFunctionCast(void (*)(void),
-+@@ -9035,6 +9040,9 @@
++@@ -9035,6 +9058,9 @@
 + 		return false;
 + 	}
 + 
@@ -808,7 +1090,7 @@ index 0000000..89b6841
 + 	queue_init(&fQueue);
 + 	fLock = IOLockAlloc();
 + 	return fLock != NULL;
-+@@ -9148,6 +9156,9 @@
++@@ -9148,6 +9174,9 @@
 + 		return false;
 + 	}
 + 
@@ -818,7 +1100,7 @@ index 0000000..89b6841
 + 	queue_init(&fWorkQueue);
 + 
 + 	fInvokeAction  = invoke;
-+@@ -9397,6 +9408,9 @@
++@@ -9397,6 +9426,9 @@
 + 		return false;
 + 	}
 + 
@@ -842,7 +1124,7 @@ index 0000000..89b6841
 + 	queueLock = IOLockAlloc();
 +--- a/iokit/Kernel/IOInterruptEventSource.cpp
 ++++ b/iokit/Kernel/IOInterruptEventSource.cpp
-+@@ -92,6 +92,15 @@
++@@ -92,6 +92,16 @@
 + 		return false;
 + 	}
 + 
@@ -850,6 +1132,7 @@ index 0000000..89b6841
 ++	// Match the local xHCI nub and its USB classes, including software interrupts.
 ++	if ((inProvider && inProvider->metaCast("Tb321fuUsbNub")) ||
 ++	    (inOwner && (inOwner->metaCast("Tb321fuUsbXhci") ||
+++	    inOwner->metaCast("AppleUSBXHCIInterrupter") || inOwner->metaCast("AppleUSBHub") ||
 ++	    inOwner->metaCast("AppleUSBHostPort") || inOwner->metaCast("IOUSBHostDevice") ||
 ++	    inOwner->metaCast("IOUSBHostInterface") || inOwner->metaCast("IOUSBHostHIDDevice")))) {
 ++		flags |= kActive;
@@ -1018,13 +1301,136 @@ index bd8c6f8..b74280b 100644
  }
 diff --git a/tests/usb/BOE.md b/tests/usb/BOE.md
 new file mode 100644
-index 0000000..d3124c1
+index 0000000..0554fc2
 --- /dev/null
 +++ b/tests/usb/BOE.md
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,211 @@
 +<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 +<!-- Source: local .184 logs, XNU 12377 and the upstream references linked below. -->
 +# TB321FU BOE USB diagnostics
++
++## 0023 on one BOE tablet, 2026-12-30
++
++With external power connected at attachment the long edge reported
++power taken and partner accessory. The USB host stayed off. The owner
++confirmed keyboard and mouse input after unplugging external power
++and reattaching the dock without it. In mode 7 the device tree had
++one USB 2.0 hub, six IOHIDInterface and five AppleUserHIDEventService
++instances. AppleHIDEventService alone misses these devices.
++
++Across 82 samples in 419 seconds, the tablet retained its route, address
++and gateway replies. The host's 46 checks reached the tablet, router,
++debug SSH and screen sharing. A further nine readings on a persistent
++SSH connection spanned 242 seconds with the hub attached. These sample
++points cannot exclude a shorter outage. The powered attachment case is open.
++
++## 0022 reference clock recovery, 2026-12-29
++
++The installed 0021 build reached the desktop. Via Wi-Fi SSH the socket
++changed from computer to powered accessory on connector 1. The second
++connector was empty. The owner observed no keyboard or mouse response.
++Both before and after the swap, the domain and all five GCC branches
++were on, TCSR USB2_CLKREF bit 0 was clear and PHY reset bit 0 was set.
++The controller reported ID 0x33313130, GCTL 0x00102000, DCTL 0x40f00000
++and DSTS 0x00400004. The device soft reset remained pending. This
++occurred before the port could be lent to the host controller.
++
++The powered branch in Tb321fuUsbWake.cpp now checks the reference clock
++and PHY reset before taking the existing console shortcut. Only a known,
++halted device with no console owner can take the recovery path. Restore
++the USB2 reference, release the PHY reset, run the existing PHY setup,
++disable clock gating and allow up to 250 ms for pending reset. Preserve
++the GCC rate, power domain, supply votes and USB3 PHY. Confirm the same
++socket twice and allow two cold dock opens until both connectors report
++empty. Do not infer controller success from the accessory report.
++
++Run `python3 -IB tests/usb/boe-phy.py` and
++`python3 -IB tests/usb/boe-role.py` on the build host. The first
++compiles the real powered branch with simulated registers, PHY and
++console. Tests cover the captured state, a warm path, bad reads, a
++role change and three bounded waits. On hardware, check the
++`phy resume`, `phy ready` and `accessory socket` lines in order, then
++check host, hub and HID enumeration and verify physical input separately.
++
++### Storage boot and long-edge dock result
++
++The initial link exceeded the available __PRELINK_TEXT space due to
++alignment. As in WifiAwdlCore.h, the added constant diagnostics use
++the existing __DATA_CONST,__const section. The linked __TEXT usage
++matched 0021 at 1,941,496 bytes. Only Tb321fuUsbWake.o changed across
++the six driver archives. The installed boot file tree differed from
++0021 in kernel.macho only.
++
++After both sockets reported empty, the owner plugged a multiport dock
++with keyboard and mouse into the long edge with no external supply.
++
++| Signal | 0021 | 0022 |
++| --- | --- | --- |
++| Reference enable / PHY reset | 0 / 1 | 1 / 0 |
++| DCTL.CSFTRST | pending | cleared |
++| Accessory handoff | refused | accepted |
++| Automatic mode | 0 | 7 (USB 2) |
++| Host controller | absent | running, 6 of 6 ports powered |
++| USB devices / interfaces / hubs | 0 / 0 / 0 | 4 / 8 / 1 |
++| HID interfaces | 0 | 6, including 3 keyboard and 2 mouse protocol interfaces |
++| Owner input test | neither responded | both worked and continued working |
++
++Interface counts are not device counts. The named IOUSBHostHIDDevice
++counter stayed zero even with working input. Keep separate counters
++for interfaces, event services and the owner's observations. The last
++host sample showed RUN and no bank fault. SSH subsequently timed out.
++The Wi-Fi menu still indicated a connection and the owner confirmed
++the same IPv4 address. Toggling Wi-Fi restored SSH with the dock attached.
++The post-reconnect sample showed six AppleUserHIDDevice objects, six
++IOHIDInterface objects, five AppleUserHIDEventService objects, and
++one AppleUSB20Hub. Use these counts alongside IOUSBHostHIDDevice when
++checking physical HID. No unplug, short-edge or SuperSpeed test here.
++
++## 0021 USB 2 dock and cold boot, 2026-12-29
++
++The 0020 owner test failed for both keyboard and mouse. There was no
++serial console on this boot from storage. The last register sample from
++V3 belongs to an earlier RAM test.
++
++* With the simulated PM plane active, HCHalted set and PORTSC 0x2a0,
++  0020 made no initial request in 70 half-second polls. 0021 permits
++  the first IOKit clamp and usability request after two polls only on
++  automatic USB 2 entry. Recheck both Type-C connectors and the same
++  single power sink, lent controller, role, PM plane, fault status and
++  registers after the blocking UCSI query. Stop after four checks.
++  Keep the ordinary three controller wake votes gated on a powered
++  connected port. No forced Run/Stop or power-supply changes.
++* Extend the ARM64e notification correction to self-registering
++  devices, interfaces, hubs and HID under the physical controller.
++  Recognize hub and xHCI interrupter owners at interrupt initialization.
++* With a running controller, examine devices below powered ports.
++  A sleeping hub or HID client without the usable capability can ask
++  IOKit for power after two samples and once more four seconds later.
++  Classify by USB class 3 or 9, including per-interface descriptors.
++  Never synthesize a transition acknowledgement. Track registry IDs
++  without retaining devices between ticks. The previous port votes
++  continue to cover USB 2 and USB 3.
++
++The patched XNU tree also supports
++`python3 -IB tests/usb/boe-pm-notify.py "$XNU"`. The tests include
++controller and device timing, overcurrent and reset status, a changed
++connector, virtual USB, missing parents, storage devices, nested hubs
++and object lifetime. The 0021 host tests passed. A physical keypress,
++mouse motion and successful unplug still require owner verification.
++
++## Late power registration and slow hubs, 2026-12-29
++
++The host model reproduced three wake requests before the controller
++joined the power plane. The revised tick waits for that attachment and
++does not spend a wake on a tick that returned `kIOPMNotYetInitialized`
++from an initial PM call. The existing three-request limit is unchanged.
++For a downstream port whose idle cancellation and two power requests
++were accepted, wait eight half-second polls before requesting power
++again. Observing state 3, a new port ID, a failed request or loss of the
++plane ends the delay. In an eight-tick offline test the same sleeping
++hub now receives one set of requests instead of eight. This is a
++count of calls in `boe-hub.py`. Verify enumeration, keypresses, pointer
++movement and console return on hardware separately.
 +
 +## Evidence from the earlier V3 session
 +
@@ -1104,9 +1510,9 @@ index 0000000..d3124c1
 +two sockets. The host tests use simulated IOKit objects and never connect
 +to a dock.
 +
-+## Physical checks still required
++## Repeatable physical checks for new builds
 +
-+1. Check the exact device and request approval for a RAM boot when the tablet is available. The daily user data is live. A RAM boot can write normal macOS state and refreshed add-ons. Preserve the installed boot and avoid any first-boot image.
++1. Check the exact device and back up data before any RAM test. A RAM boot can write normal macOS state and refreshed add-ons. Preserve the installed boot and avoid any first-boot image.
 +2. Verify the desktop, visible output, touch, backlight and idle wake first. Record only USB counters. With the PC disconnected use a single known-good USB 2 input device, then the same unpowered dock and keyboard plus mouse on the long edge. Keep the second connector empty.
 +3. Require a running command/status pair, ring traffic, port and device services, HID binding and observed physical movement and typing. Confirm that unplug returns the controller and serial console. Repeat after unplugging. Charging alone proves none of those steps.
 +4. A RAM boot from Fastboot can inherit an already running USB controller. A genuine boot from storage is a separate test requiring its own installation decision. USB 3 throughput, simultaneous power delivery, external displays and USB audio are outside the measured cases.
@@ -1191,10 +1597,10 @@ index 0000000..afceeca
 +}
 diff --git a/tests/usb/boe-hub.py b/tests/usb/boe-hub.py
 new file mode 100755
-index 0000000..b085597
+index 0000000..2b0818b
 --- /dev/null
 +++ b/tests/usb/boe-hub.py
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,250 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +# Source: TB321FU V3 dock status, physical host worker and OSObject lifetime rules.
@@ -1205,7 +1611,7 @@ index 0000000..b085597
 +assert __debug__
 +root=Path(__file__).resolve().parents[2]/'package/usb'
 +host=(root/'Tb321fuUsbHost.cpp').read_text()
-+tick=host[host.index('void usbHostTick('):host.index('void usbHostPorts(',host.index('void usbHostTick('))]
++tick=host[host.index('static unsigned usbClass('):host.index('void usbHostPorts(',host.index('void usbHostTick('))]
 +assert 'gRegs.write' not in tick and 'gMmu.write' not in tick
 +source=r'''
 +#include "Tb321fuUsb.h"
@@ -1234,6 +1640,11 @@ index 0000000..b085597
 +    }
 +};
 +struct OSDictionary: OSObject {const char *kind;};
++constexpr unsigned kIOPMDeviceUsable=0x8000;
++struct OSNumber: OSObject {
++    unsigned value;
++    unsigned unsigned32BitValue(){return value;}
++};
 +struct OSIterator: OSObject {
 +    std::vector<OSObject *> ports;
 +    unsigned current=0;
@@ -1244,17 +1655,31 @@ index 0000000..b085597
 +struct IOService : IORegistryEntry {
 +    uint64_t key=0;
 +    const char *kind="";
-+    bool inactive=false,in=true,fail=false;
-+    unsigned state=3, desired=3, votes=0,privateVotes=0,idle=0,usable=0,clamp=0;
++    unsigned cls=~0u,caps=0;
++    bool metaCast(const char *k){return !strcmp(k,kind);}
++    unsigned currentCapability(){return caps;}
++    OSIterator *getChildIterator(int p){
++        assert(p==gIOServicePlane);
++        auto *it=new OSIterator;++allocations;
++        for(auto *s:inventory)if(s->parent==this)it->ports.push_back(s);
++        return it;
++    }
++    OSObject *copyProperty(const char *k){
++        assert(!strcmp(k,metaCast("IOUSBHostDevice")?"bDeviceClass":"bInterfaceClass"));
++        if (cls==~0u)return nullptr;
++        auto *v=new OSNumber;++allocations;v->value=cls;return v;
++    }
++    bool inactive=false,in=true,fail=false,failVote=false;
++    unsigned state=3, desired=3, votes=0,privateVotes=0,idle=0,usable=0,clamp=0,notReady=0;
 +    bool isInactive(){return inactive;}
 +    bool inPlane(int p){assert(p==gIOPowerPlane);return in;}
 +    IORegistryEntry *getProvider(){return parent;}
 +    unsigned getPowerState(){return state;}
 +    unsigned getDesiredPowerState(){return desired;}
 +    unsigned changePowerStateTo(unsigned n){assert(n==3);++votes;return 0;}
-+    unsigned changePowerStateToPriv(unsigned n){assert(n==3);++privateVotes;return 0;}
++    unsigned changePowerStateToPriv(unsigned n){assert(n==3);++privateVotes;return failVote?1:0;}
 +    unsigned temporaryPowerClampOn(){++clamp;return 0;}
-+    unsigned makeUsable(){++usable;return 0;}
++    unsigned makeUsable(){++usable;if(notReady){--notReady;return kIOPMNotYetInitialized;}return 0;}
 +    uint64_t getRegistryEntryID(){return key;}
 +    unsigned setIdleTimerPeriod(unsigned n){assert(!n);++idle;return fail?1:0;}
 +    static OSDictionary *serviceMatching(const char *k){
@@ -1282,15 +1707,27 @@ index 0000000..b085597
 +UsbHostWake gWake;
 +UsbInitialPower gInitialPower;
 +UsbLivePorts gLivePorts;
++bool gAutomaticUsb2=true, dockConfirmed=true, race=false;
++unsigned gDockRequests=0, queries=0, portSC=0x206e1, portSS=0;
++UsbChildren gSleeping;
++bool usbRecheckDock(){++queries;if(race)gRegs.command=5;return dockConfirmed;}
 +struct {unsigned parent,actual,desired,clients,on,cmd,sts,vote,usable;} gLastConnected;
-+void usbHostPorts(uint32_t *v){v[0]=0x206e1;v[1]=0;}
++void usbHostPorts(uint32_t *v){v[0]=portSC;v[1]=portSS;}
 +''' + tick + r'''
 +int main(){
 +    ctrl.parent=&provider;
 +    ctrl.state=ctrl.desired=0;
++    // xHCI startup can finish before asynchronous power-plane attachment.
++    ctrl.in=false;
++    for(int i=0;i<70;++i)usbHostTick();
++    assert(!gWake.requests && !gWake.samples && !ctrl.votes && !ctrl.clamp && !ctrl.usable);
++    ctrl.in=true;
++    ctrl.notReady=3;
++    for(int i=0;i<3;++i)usbHostTick();
++    assert(!gWake.requests && !ctrl.votes && ctrl.clamp==1 && ctrl.usable==3);
 +    for(int i=0;i<70;++i)usbHostTick();
 +    assert(gConnectedSample && !gPortsSeen && gWake.requests==3 && ctrl.votes==3);
-+    assert(ctrl.clamp==1 && ctrl.usable==4 && !allocations);
++    assert(ctrl.clamp==1 && ctrl.usable==7 && !allocations);
 +    assert(gLastConnected.actual==0 && gLastConnected.desired==0);
 +    gRegs.command=5;gRegs.status=0x10;ctrl.state=ctrl.desired=3;
 +    IOService root,dock,other,wrong,dead,unmanaged,zero,hub;
@@ -1309,12 +1746,18 @@ index 0000000..b085597
 +    assert(root.idle==1 && !root.votes && dock.idle==1 && !dock.votes);
 +    assert(hub.votes==1 && hub.privateVotes==1 && hub.idle==1);
 +    assert(gLivePorts.count==3 && !gLivePorts.known(4));
++    // Repeated snapshots of the same asynchronous transition must not
++    // enqueue two more power votes and an idle request every half second.
++    for(int i=0;i<7;++i)usbHostTick();
++    assert(hub.votes==1 && hub.privateVotes==1 && hub.idle==1);
++    usbHostTick();
++    assert(hub.votes==2 && hub.privateVotes==2 && hub.idle==1);
 +    hub.state=3;
 +    for(int i=0;i<120;++i)usbHostTick();
 +    assert(!allocations && root.idle==1 && hub.idle==1 && dock.idle==1);
 +    assert(!zero.idle && !unmanaged.idle && !dead.idle && !other.votes && !other.idle);
 +    hub.state=1;usbHostTick();
-+    assert(hub.idle==2 && hub.votes==2 && hub.privateVotes==2);
++    assert(hub.idle==2 && hub.votes==3 && hub.privateVotes==3);
 +    hub.state=3;hub.key=17;hub.fail=true;usbHostTick();assert(hub.idle==3);
 +    hub.fail=false;usbHostTick();usbHostTick();
 +    assert(hub.idle==4 && gLivePorts.known(17));
@@ -1328,11 +1771,78 @@ index 0000000..b085597
 +    gMmu.fault=0;gStorm=true;usbHostTick();
 +    gStorm=false;gMapped=false;usbHostTick();
 +    gMapped=true;ctrl.inactive=true;usbHostTick();
-+    assert(hub.votes==2 && hub.idle==5 && ctrl.votes==3);
++    assert(hub.votes==3 && hub.idle==5 && ctrl.votes==3);
++    // A failed asynchronous submission is retried immediately. Losing
++    // the power plane invalidates remembered downstream port states.
++    ctrl.inactive=false;ctrl.in=false; usbHostTick();
++    assert(hub.votes==3 && hub.idle==5 && gLivePorts.count==0);
++    ctrl.in=true; hub.fail=true;usbHostTick();hub.fail=false;usbHostTick();
++    assert(hub.votes==5 && hub.privateVotes==5 && hub.idle==7);
++    hub.state=3;usbHostTick();
++    hub.state=1;hub.failVote=true;usbHostTick();
++    assert(hub.votes==6 && hub.idle==8);
++    hub.failVote=false;usbHostTick();usbHostTick();
++    assert(hub.votes==7 && hub.privateVotes==7 && hub.idle==9);
++    assert(gLivePorts.count==3);
++    ctrl.in=false;usbHostTick();assert(!gLivePorts.count);
++    ctrl.in=true;usbHostTick();
++    assert(hub.votes==8 && hub.idle==10);
++    // The dock and HID clients are separate from their already-on ports.
++    hub.state=3;
++    IOService usbHub,mouse,iface,storage,webcam,awake,detached,foreign;
++    for(auto p:{&usbHub,&mouse,&storage,&webcam,&awake,&detached,&foreign}){
++        p->kind="IOUSBHostDevice";p->state=1;p->key=100+inventory.size();
++        p->parent=&hub;p->cls=9;inventory.push_back(p);
++    }
++    usbHub.parent=&root;
++    mouse.cls=0;iface.kind="IOUSBHostInterface";iface.cls=3;iface.parent=&mouse;
++    inventory.push_back(&iface);storage.cls=8;webcam.cls=14;foreign.parent=&other;
++    awake.caps=kIOPMDeviceUsable;detached.inactive=true;
++    usbHostTick();assert(!usbHub.usable && !mouse.usable);
++    usbHostTick();assert(usbHub.usable==1 && mouse.usable==1 && gDockRequests==2);
++    for(int i=0;i<7;++i)usbHostTick();
++    assert(gDockRequests==2);
++    for(int i=0;i<90;++i)usbHostTick();
++    assert(usbHub.usable==2 && mouse.usable==2 && gDockRequests==4);
++    assert(!storage.usable && !webcam.usable && !foreign.usable && !awake.usable && !detached.usable);
++    usbHub.state=2;mouse.key=555;
++    gStorm=true;usbHostTick();usbHostTick();gStorm=false;
++    gMmu.fault=2;usbHostTick();usbHostTick();gMmu.fault=0;
++    gRegs.status=1;usbHostTick();usbHostTick();gRegs.status=0x10;
++    gAutomaticUsb2=false;usbHostTick();usbHostTick();gAutomaticUsb2=true;
++    usbHostTick();assert(gDockRequests==4);
++    usbHostTick();assert(gDockRequests==5 && mouse.usable==3);
++    puts("PASS suspended hub and keyboard/mouse interface, two spaced requests, active, virtual and storage skipped");
++    inventory.clear();
++    ctrl.clamp=ctrl.usable=ctrl.votes=0;
++    gWake={};gInitialPower={};portSC=0x2a0;
++    gRegs.command=0;gRegs.status=0x11;
++    gAutomaticUsb2=false;
++    for(int i=0;i<16;++i)usbHostTick();
++    assert(!queries && !ctrl.usable);gAutomaticUsb2=true;
++    for(auto bad:{0xffffffffu,8u,16u,1u<<31}){
++        portSC=bad;usbHostTick();usbHostTick();
++    }
++    portSC=0x2a0;
++    for(auto bad:{4u,0x100u,0x800u,0x1000u,0xffffffffu}){
++        gRegs.status=bad|1;usbHostTick();usbHostTick();
++    }
++    gRegs.status=0x11;
++    assert(!queries && !ctrl.usable);
++    dockConfirmed=false;
++    for(int i=0;i<70;++i)usbHostTick();
++    assert(queries==4 && !ctrl.usable && !ctrl.clamp && !ctrl.votes);
++    dockConfirmed=true;race=true;gInitialPower={};
++    usbHostTick();usbHostTick();assert(!ctrl.usable && !ctrl.clamp);
++    gRegs.command=0;race=false;
++    for(int i=0;i<30;++i)usbHostTick();
++    assert(queries==6 && ctrl.usable==1 && ctrl.clamp==1 && !ctrl.votes && !gWake.requests);
++    puts("PASS empty PORTSC: only automatic confirmed USB2 dock can prime PM, races and errors veto, ordinary wake budget intact");
 +    for(auto &p:parents)assert(p.refs==1);
 +    for(auto p:inventory)assert(p->refs==1);
 +    assert(ctrl.refs==1 && provider.refs==1 && wrong.refs==1 && !allocations);
 +    puts("PASS compiled host tick, V3 stopped controller, nested hubs, idle cancellation, retry, unplug, unrelated controllers, fault and reference balance");
++    puts("PASS late PM plane, deferred usability, asynchronous port vote spacing and reattachment");
 +}
 +'''
 +with tempfile.TemporaryDirectory() as tmp:
@@ -1341,9 +1851,187 @@ index 0000000..b085597
 +                    '-fno-sanitize-recover=all','-I',root,'-x','c++','-','-o',exe],
 +                   input=source,text=True,check=True)
 +    subprocess.run([exe],check=True)
+diff --git a/tests/usb/boe-phy.py b/tests/usb/boe-phy.py
+new file mode 100755
+index 0000000..cd8ef52
+--- /dev/null
++++ b/tests/usb/boe-phy.py
+@@ -0,0 +1,107 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: TB321FU BOE 0021 dock trace, storage boot. No board access.
++# Exercise the driver's real powered-domain branch against register doubles.
++from pathlib import Path
++import subprocess
++import tempfile
++
++src=(Path(__file__).resolve().parents[2]/'package/usb/Tb321fuUsbWake.cpp').read_text()
++assert 'if (powered() && allRunning()) return openPoweredUsb();' in src
++code=r"""
++#include <cassert>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <string>
++using U=uint32_t;
++static U state;
++static bool ref_stuck, reset_stuck, soft_stuck, changed;
++static std::string sequence;
++struct Registers {
++    std::map<U,U> values;
++    U read(U at) { return values.at(at); }
++    void change(U at,U clear,U set);
++    bool wait(U at,U mask,U target,U budget);
++};
++"""
++code+=src[src.index('Registers gGcc,'):src.index('bool windows(void)')]
++code+=r"""
++void Registers::change(U at,U clear,U set) {
++    if(this==&gTcsr) {
++        assert(at==kClockRef && clear==0 && set==1);
++        sequence+='C'; if(ref_stuck) return;
++    } else if(this==&gPhyReset) {
++        assert(at==0 && (gTcsr.read(kClockRef)&1) && (clear^set)==1);
++        sequence+=set?'A':'R'; if(clear && reset_stuck) return;
++    } else {
++        assert(this==&gCore && at==0xc110 && set==1 && !clear);
++        assert(sequence.back()=='P'); sequence+='G';
++    }
++    values.at(at)=(values.at(at)&~clear)|set;
++}
++bool Registers::wait(U at,U mask,U target,U budget) {
++    if(this==&gCore) {
++        assert(at==0xc704 && mask==0x40000000 && target==0 && budget==250000);
++        assert(sequence.back()=='G'); sequence+='W';
++        if(!soft_stuck) values.at(at)&=~mask;
++    } else assert(budget==1000 && mask==1 && (this==&gTcsr || this==&gPhyReset));
++    return (read(at)&mask)==target;
++}
++U tb321fu_usb_console_state() { return state; }
++void IODelay(U d) { assert(d==200); if(changed) state=2; }
++void phyStart() {
++    assert((gTcsr.read(kClockRef)&1) && !(gPhyReset.read(0)&1));
++    assert(sequence.back()=='R'); sequence+='P';
++}
++const char *tb321fu_usb_console_open() {
++    sequence+='O';
++    if(!(gTcsr.read(kClockRef)&1) || (gPhyReset.read(0)&1) || (gCore.read(0xc704)&0x40000000))
++        return "soft reset did not finish";
++    return nullptr;
++}
++"""
++code+=src[src.index('const char *openPoweredUsb()'):src.index('const char *wake(bool rails)')]
++code+=r"""
++void init(U ref=0,U reset=1,U dctl=0x40f00000) {
++    sequence.clear(); state=1; changed=ref_stuck=reset_stuck=soft_stuck=false;
++    gGcc.values={{kReset,0},{kDomain,0xf822f800},{kDomainState,0x4070000}};
++    for(const auto &b:kBranches) gGcc.values[b.at]=1;
++    gTcsr.values={{kClockRef,ref}}; gPhyReset.values={{0,reset}};
++    gCore.values={{0xc120,0x33313130},{0xc110,0x00102000},{0xc704,dctl},{0xc70c,0x00400004}};
++    assert(powered() && allRunning());
++}
++void check(const char *expected,bool success=false) {
++    auto r=openPoweredUsb();
++    assert((r==nullptr)==success && sequence==expected);
++    assert(gCore.read(0xc110)==0x00102001 || sequence.find('G')==std::string::npos);
++}
++int main() {
++    init(); assert(tb321fu_usb_console_open()!=nullptr); // previous fast path
++    init(); check("CRPGWO",true); // exact BOE stuck reset
++    init(0,1,0x00f00000); check("CRPGWO",true);
++    init(0,0); check("CARPGWO",true);
++    init(1,1); check("RPGWO",true);
++    init(1,0,0x00f00000); check("O",true);
++    init(~0U,1); check("");
++    init(0,~0U); check("");
++    init(); gCore.values[0xc120]=0; check("");
++    init(); gCore.values[0xc110]=1U<<12; check("");
++    init(); gCore.values[0xc704]|=1U<<31; check("");
++    init(); gCore.values[0xc70c]=4; check("");
++    init(); gCore.values[0xc70c]=~0U; check("");
++    init(); gGcc.values[kReset]=1; check("");
++    init(); state=2; check("");
++    init(); changed=true; check("C");
++    init(); ref_stuck=true; check("C");
++    init(); reset_stuck=true; check("CR");
++    init(); soft_stuck=true; check("CRPGW");
++}
++"""
++with tempfile.TemporaryDirectory() as tmp:
++    p=Path(tmp)/'boe-phy'
++    subprocess.run(['clang++','-std=c++20','-O1','-fsanitize=address,undefined',
++                    '-fno-sanitize-recover=all','-x','c++','-','-o',p],input=code,text=True,check=True)
++    subprocess.run([p],check=True)
++print('PASS powered USB: old failure, cold and warm states, halted-device guards, three timeouts. Simulated PHY and controller.')
+diff --git a/tests/usb/boe-pm-notify.py b/tests/usb/boe-pm-notify.py
+new file mode 100755
+index 0000000..021f85c
+--- /dev/null
++++ b/tests/usb/boe-pm-notify.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: BOE XNU 12377 physical USB notification gate and IOKit object lifetime rules.
++"""Run only the added selector with a mock USB ancestry, without hardware."""
++from pathlib import Path
++import tempfile, subprocess, sys
++assert __debug__
++text=(Path(sys.argv[1])/'iokit/Kernel/IOServicePM.cpp').read_text()
++start=text.index('bool tbUsbNode = false;')
++added=text[start:text.index('#endif',start)]
++assert 'tbUsbNode || (powerDriver == this &&' in text
++src=r'''
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <initializer_list>
++const int gIOServicePlane=1;
++#define OSSafeReleaseNULL(p) do{if (p) (p)->release();p=nullptr;}while(0)
++struct IORegistryEntry{
++    const char *type="Other";
++    int refs=1;
++    IORegistryEntry *up=nullptr;
++    bool metaCast(const char *s) const {return !strcmp(type,s);}
++    IORegistryEntry *copyParentEntry(int plane) {
++        assert(plane==1);
++        if(up)++up->refs;
++        return up;
++    }
++    void release(){assert(refs>1); --refs;}
++    bool notify(IORegistryEntry *powerDriver) {
++''' +added+r'''
++        return tbUsbNode;
++    }
++};
++int main(){
++    IORegistryEntry ctrl{"Tb321fuUsbXhci"},fake{"AppleUSBUserHCI"},path[16],dev;
++    IORegistryEntry *last=&ctrl;
++    for(auto &x:path){x.up=last;last=&x;}
++    for(auto name:{"IOUSBHostDevice","IOUSBHostInterface","AppleUSBHub","IOUSBHostHIDDevice"}){
++        dev.type=name;
++        for(auto p:{&ctrl,&path[0],&path[6],&path[14]}){
++            dev.up=p;assert(dev.notify(&dev));assert(!dev.notify(&ctrl));
++        }
++        dev.up=&path[15];assert(!dev.notify(&dev));
++        dev.up=nullptr;assert(!dev.notify(&dev));
++        dev.up=&fake;assert(!dev.notify(&dev));
++    }
++    dev.type="Other";dev.up=&ctrl;assert(!dev.notify(&dev));
++    path[0].up=&path[1];dev.up=&path[0];dev.type="AppleUSBHub";assert(!dev.notify(&dev));
++    for(auto &x:path)assert(x.refs==1);
++    assert(ctrl.refs==1 && fake.refs==1);
++    puts("PASS physical USB PM callbacks, self-registration, nesting, depth, detached, unrelated, virtual controller and reference balance");
++}
++'''
++with tempfile.TemporaryDirectory() as td:
++    exe=Path(td)/'test-pm'
++    subprocess.run(['clang++','-std=c++20','-Wall','-Werror','-fsanitize=address,undefined',
++                    '-fno-sanitize-recover=all','-x','c++','-','-o',exe],input=src,text=True,check=True)
++    subprocess.run([exe],check=True)
 diff --git a/tests/usb/boe-queues.py b/tests/usb/boe-queues.py
 new file mode 100755
-index 0000000..5473b2a
+index 0000000..6facf2b
 --- /dev/null
 +++ b/tests/usb/boe-queues.py
 @@ -0,0 +1,109 @@
@@ -1436,7 +2124,7 @@ index 0000000..5473b2a
 +    assert(!loop.eventSourcePerformsWork(&stranger));
 +    stranger.initInterrupt(nullptr, &other);
 +    assert(!loop.eventSourcePerformsWork(&stranger));
-+    for (auto name: {"Tb321fuUsbXhci","AppleUSBHostPort","IOUSBHostDevice","IOUSBHostInterface","IOUSBHostHIDDevice"}) {
++    for (auto name: {"Tb321fuUsbXhci","AppleUSBXHCIInterrupter","AppleUSBHub","AppleUSBHostPort","IOUSBHostDevice","IOUSBHostInterface","IOUSBHostHIDDevice"}) {
 +        IOEventSource soft; Obj owner{name};
 +        soft.initInterrupt(&owner, nullptr);
 +        assert(loop.eventSourcePerformsWork(&soft)==bool(BOE_ARM64E));
@@ -1458,10 +2146,10 @@ index 0000000..5473b2a
 +        subprocess.run([binary],check=True)
 diff --git a/tests/usb/boe-role.py b/tests/usb/boe-role.py
 new file mode 100755
-index 0000000..8010236
+index 0000000..5186da0
 --- /dev/null
 +++ b/tests/usb/boe-role.py
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,102 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +# Source: TB321FU USB worker. Run the actual connector decision code with a fake DSP, clock and USB controller.
@@ -1480,7 +2168,7 @@ index 0000000..8010236
 +#include "Tb321fuUsb.h"
 +#include <cassert>
 +#include <cstdio>
-+int32_t tb321fu_usb_auto=1;
++int32_t tb321fu_usb_auto=1, tb321fu_usb_mode=UsbSlow;
 +uint32_t state=1, starts, queries, a, b;
 +bool news, clocks=true, heard, success=true;
 +void IOSleep(unsigned) {}
@@ -1514,6 +2202,15 @@ index 0000000..8010236
 +    assert(!tick(dock,UINT32_MAX));
 +    heard=true; assert(!tick(dock,0));
 +    heard=false; assert(tick(dock,0) && usbConfirmAccessory());
++    assert(!usbRecheckDock());
++    state=3; assert(usbRecheckDock());
++    a=pc; assert(!usbRecheckDock());
++    a=0; b=dock; assert(!usbRecheckDock());
++    a=dock; b=UINT32_MAX; assert(!usbRecheckDock());
++    b=pc; assert(!usbRecheckDock());
++    b=0; tb321fu_usb_auto=0; assert(!usbRecheckDock());
++    tb321fu_usb_auto=1;tb321fu_usb_mode=UsbConsole;assert(!usbRecheckDock());
++    tb321fu_usb_mode=UsbSlow;state=2;
 +    // Changes during provider setup must veto the tentative switch.
 +    a=pc; assert(!usbConfirmAccessory());
 +    a=0; b=dock; assert(!usbConfirmAccessory());
@@ -1535,7 +2232,18 @@ index 0000000..8010236
 +    assert(!tick(pc,0) && !tick(pc,0) && state==1 && starts==4);
 +    assert(!tick(0,dock));
 +    clocks=true; assert(!tick(0,0));
++    // The powered but reset console may only retry twice per physical
++    // attachment, even when every poll carries a fresh notice.
++    success=false;
++    assert(!tick(dock,0) && !tick(0,dock) && !tick(dock,0) && starts==4);
++    assert(!tick(dock,UINT32_MAX) && !tick(dock,0) && starts==4);
++    for (unsigned n=0;n<75;n++) assert(!tick(dock,0));
++    assert(starts==6);
++    assert(!tick(0,UINT32_MAX) && !tick(dock,0) && !tick(dock,0) && starts==6);
++    success=true;assert(!tick(0,0));
++    assert(!tick(dock,0) && starts==6);
 +    assert(tick(dock,0) && state==2 && usbConfirmAccessory());
++    assert(starts==7);
 +    puts("PASS actual role worker: cold console, detach, V3 dock, live PC, both sockets, unanswered query, switch race, automatic off, clock failure budget");
 +}
 +"""

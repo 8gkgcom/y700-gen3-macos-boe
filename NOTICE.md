@@ -1,6 +1,6 @@
 # 来源、修改与许可
 
-本仓库发布的是 2026-12-29 整理的 BOE 适配差异和开发工具。保留上游版权信息和各文件的 SPDX 标记。设备树的一般适用条款见 [GPL-2.0-or-later](LICENSE)。具体组件遵循各自的原许可，补丁文件同时涉及多个组件时请分别查看目标文件和新增文件头。
+本仓库发布的是 2026-12-30 整理的 BOE 适配差异和开发工具。保留上游版权信息和各文件的 SPDX 标记。设备树的一般适用条款见 [GPL-2.0-or-later](LICENSE)。具体组件遵循各自的原许可，补丁文件同时涉及多个组件时请分别查看目标文件和新增文件头。
 
 ## 固定源码版本
 
@@ -16,7 +16,7 @@
 
 ## 修改范围与版权
 
-- `01` 调整 PRC .184 引导资料校验、BOE 面板、触控报告、内存配置与存储边界。`02` 调整帧缓冲、Metal 转换、增量写入、直接输出及调度。`03` 修改 HAL、采音、侧键、输入与桌面辅助程序。`04` 包含 USB 主机和 XNU 队列实验。`05` 修改 Linux 工具链和内核构建。
+- `01` 调整 PRC .184 引导资料校验、BOE 面板、触控报告、内存配置与存储边界。`02` 调整帧缓冲、Metal 转换、增量写入、直接输出及调度。`03` 修改 HAL、采音、侧键、输入与桌面辅助程序。`04` 包含 USB 主机和 XNU 队列实验。`05` 修改 Linux 工具链和内核构建。`06` 增加显示补丁、RC5 双缓冲和模拟测试，包含 BSD-2-Clause-Patent 与 MIT 组件。`07` 更新音频、按键与背光，保留 BSD-2-Clause-Patent 声明。`08` 提供 GPL-2.0-or-later 桌面辅助工具与离线容量规划。
 - Copyright (c) 2026, UniXNU contributors. All rights reserved. Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved. 参见 [BSD-2-Clause-Patent](BSD-2-Clause-Patent.txt)。音频和部分板级代码源自 [limingerf/UniXNU-tb710fu](https://github.com/limingerf/UniXNU-tb710fu)。显示助手及标明 MIT 的部分见 [MIT](MIT.txt)。
 - Copyright (c) 2026, blu-sharky. All rights reserved. ShengUfs 相关来源见 [BSD-2-Clause](BSD-2-Clause.txt)。存储生成器仅为本地的固定版本生成差异。
 - `04` 中两个 XNU 12377 补丁修改电源管理事件源和工作循环的队列处理。对应 Apple 开源代码及其修改遵循 [APSL 2.0](APSL-2.0.txt)，保留 [Apple XNU](https://github.com/apple-oss-distributions/xnu) 原文件版权及许可声明。修改源码以可读差异形式发布在[本项目](https://github.com/8gkgcom/y700-gen3-macos-boe/blob/main/04-usb-experimental.patch)。

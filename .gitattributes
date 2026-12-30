@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Match the bytes verified by SHA256SUMS on all development hosts.
+* text=auto eol=lf
+*.patch text eol=lf

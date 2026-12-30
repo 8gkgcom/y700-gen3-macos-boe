@@ -22,6 +22,8 @@ FORMS = {
     'exit': 'GPU: exit %', 'unsupported': 'GPU: tune unsupported',
     'tune_failed': 'GPU: tune fallback', 'start': 'GPU: start',
     'ready': 'GPU: ready',
+    'sample': 'GPU: jobs % source % us %',
+    'mapping': 'out: map % import %',
     'copies': 'perf: copies % total % late60 % late30 % wait % map % release % full %',
     'fence': 'tb321fu display: held fence checked % waited %, % ms longest % us, given up %',
     'metal': 'tb321fu gpu: metal jobs, timed % stamped %, over 8 ms % 16 ms % 33 ms % 100 ms %, longest % us, slow %',
@@ -43,6 +45,10 @@ def valid(name, values):
     if name == 'choose' and (values[4] > 1 or (values[4] and values[3])):
         return False
     if name in ('active', 'aperture', 'service') and max(values) > 1:
+        return False
+    if name == 'sample' and (not values[0] or values[1] not in (1280,1600) or max(values)>0xffffffff):
+        return False
+    if name == 'mapping' and (values[0]>0xffffffff or values[1]>1 or (values[0] and values[1])):
         return False
     return True
 
@@ -75,7 +81,8 @@ def summary(events):
     last, batch, choices, tests, clean = {}, {}, {}, {}, None
     failures = incomplete = epochs = 0
     early, first, recent = {}, {}, {}
-    ready = False
+    ready = running = False
+    sampled, sequence = {}, 0
     for key, values in events:
         if not key.startswith('gpu.'):
             continue
@@ -86,17 +93,27 @@ def summary(events):
             epochs += 1
             if ready:
                 early, first, recent = {}, {}, {}
-            ready = False
+            ready = running = False
+            sampled, sequence = {}, 0
             last, batch, choices, tests, clean = {}, {}, {}, {}, None
         if name == 'ready':
-            ready = True
+            ready = running = True
+        if name == 'exit':
+            running = False
+        if name == 'sample' and running and values[0]>sequence:
+            sequence, width, us = values
+            stats=sampled.setdefault(str(width),dict(count=0,total_us=0,max_us=0,last_job=0))
+            stats['last_job']=sequence
+            stats['count']+=1
+            stats['total_us']+=us
+            stats['max_us']=max(stats['max_us'],us)
         if name in ('copies', 'fence', 'metal'):
-            if ready:
+            if running:
                 if name in recent and any(x < y for x,y in zip(values,recent[name])):
                     first.pop(name, None)
                 first.setdefault(name, values)
                 recent[name] = values
-            else:
+            elif not ready:
                 early[name] = values
         if name in ('fallback', 'mismatch', 'tune_failed') or (name == 'exit' and values[0]):
             failures += 1
@@ -107,7 +124,15 @@ def summary(events):
             width, pixels, wrong, us = values
             tests[str(width)] = dict(pixels=pixels, bad=wrong, us=us)
         if name == 'pace':
+            if 'frames' in batch:
+                incomplete += 1
             batch = {'pace': values}
+        if name == 'blocks':
+            if 'frames' in batch:
+                incomplete += 1
+            if 'blocks' in batch or 'frames' in batch:
+                batch = {}
+            batch['blocks'] = values
         if name == 'frames':
             if 'frames' in batch:
                 batch = {}
@@ -126,7 +151,14 @@ def summary(events):
                     clean = dict(native=native, scaled=scaled, staged=st, delta=delta, proof=proof, direct=direct,
                                  bad=bad, rejected=rejected, samples=checks, changed=changed,
                                  direct_mean_ms=avg(wait + verify, direct * 1000),
-                                 direct_wait_us=avg(wait, direct), direct_check_us=avg(verify, direct), pace=None)
+                                 direct_wait_us=avg(wait, direct), direct_check_us=avg(verify, direct), pace=None,
+                                 staging=None)
+                    if 'blocks' in batch:
+                        written, check_us, blit_us = batch['blocks']
+                        frame_bytes = 1600*2560*4
+                        if (st-delta)*frame_bytes <= written <= st*frame_bytes and not written%64:
+                            clean['staging'] = dict(bytes_written=written,
+                                bytes_avoided=st*frame_bytes-written,check_us=check_us,blit_us=blit_us)
                     if 'pace' in batch:
                         n, advanced, us, total, late = batch['pace']
                         if n in (jobs, jobs-1) and max(advanced, late) <= n:
@@ -138,11 +170,14 @@ def summary(events):
                 incomplete += 1
             batch = {}
         last[name] = values
+    if 'frames' in batch:
+        incomplete += 1
     cache = None
     if 'imports' in last:
         hits, misses = last['imports']
         cache = dict(hits=hits, misses=misses, fraction=avg(hits, hits+misses))
     active = last.get('active')
+    mapped = last.get('mapping')
     # Do not attribute a counter that straddles "ready" to the steady period.
     pre, post = {}, {}
     for k, col, label in [('metal',6,'metal_max_us'),('fence',3,'fence_max_us'),
@@ -156,6 +191,8 @@ def summary(events):
             post[label] = recent[k][col] - first[k][col]
     return dict(starts=epochs, baseline_tests=tests, benchmark=choices,
                 before_ready=pre, after_ready_deltas=post, ready_observed=ready,
+                mapping=dict(result=mapped[0],imported=bool(mapped[1])) if mapped else None,
+                worker_samples=sampled,exit_code=last.get('exit',[None])[0],
                 integer_active=dict(native=bool(active[0]), scaled=bool(active[1])) if active else None,
                 unsupported='unsupported' in last, import_sample=cache, last_coherent=clean,
                 incomplete_reports=incomplete, faults_or_fallbacks=failures, interactive_fps=None)

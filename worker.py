@@ -49,16 +49,17 @@ def inspect_worker(path, profile):
         at = cd+offset+i*32
         assert hashlib.sha256(b[i*4096:min(start,(i+1)*4096)]).digest() == sb[at:at+32]
     assert all(x in b[:start] for x in [b'boe_present', b'MTLCreateSystemDefaultDevice', b'dispatchThreadgroups'])
-    assert profile in ('motion','direct')
+    assert profile in ('motion','direct','rc5')
     for marker in (b'boe_integer', b'BOE GPU: active', b'BOE GPU: choose', b'BOE GPU: imports'):
-        assert (marker in b[:start]) == (profile == 'motion'), 'Mismatch between worker and selected profile'
+        assert (marker in b[:start]) == (profile != 'direct'), 'Mismatch between worker and selected profile'
+    assert (b'BOE pair: import' in b[:start]) == (profile == 'rc5'), 'Wrong page-flip worker'
     return dict(arm64e=True, signature_pages=True, profile=profile,
                 cdhash=hashlib.sha256(sb[cd:cd+n]).hexdigest()[:40], sha256=hashlib.sha256(b).hexdigest())
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('profile', choices=['direct','motion'])
+    p.add_argument('profile', choices=['direct','motion','rc5'])
     p.add_argument('executable', type=Path)
     args = p.parse_args()
     inspect_worker(args.executable, args.profile)

@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 DEVICE = ('PolCPP/unixnu-y700-gen3', '265d634c6de8aa8bb0a8d532add8c2372806d8cd')
 GOP = ('UniXNU/GopFramebuffer', 'b0d812d578efa2acb005b66f73168891719af09a')
 UFS = ('UniXNU/ShengUfs', '99d8bcd3e43dd24fc3c8437c67b5d4cc71ab94d0')
-CORE = ['01-board-touch.patch', '02-display.patch', '03-audio-input.patch']
+CORE = ['01-board-touch.patch', '02-display.patch', '03-audio-input.patch', '06-display-rc5.patch', '08-desktop-capacity.patch']
 USB = '04-usb-experimental.patch'
 
 
@@ -60,8 +60,8 @@ def verify_patch(path):
     require(table.count(digest + '  ' + path.name) == 1, 'Check the source file: ' + path.name)
 
 
-def stage_device(device, usb):
-    for name in CORE + ([USB] if usb else []):
+def stage_device(device, usb, media=False):
+    for name in CORE + ([USB] if usb else []) + (['07-audio-keys.patch'] if media else []):
         verify_patch(HERE / name)
         apply(device, HERE / name)
 
@@ -111,7 +111,31 @@ def motion(motion_dir, gop, info, temp):
     apply(gop, patch)
     for name in files:
         require((gop / name).read_bytes() == (after / name).read_bytes(), '0018 did not round-trip')
+    apply(gop, motion_dir / '0019-boe-shadow.patch')
     return before
+
+
+def rc5_worker(device, destination):
+    # Keep the 0019 sources intact for comparisons. Only contains public source.
+    base = device / 'patches/boe-graphics/present/output/motion'
+    patches = base / 'rc5'
+    destination.mkdir()
+    git(destination, 'init', '--quiet')
+    for name in ('BoeMotion.h', 'boe-present.mm'):
+        shutil.copyfile(base / name, destination / name)
+    for name in ('0025-boe-order', '0025-rc4-ahead', '0025-rc5-worker'):
+        apply(destination, patches / (name + '.patch'))
+    shutil.copyfile(patches / 'BoeFlipRoute.h', destination / 'BoeFlipRoute.h')
+
+
+def rc5_display(motion_dir, gop):
+    src = motion_dir / 'rc5'
+    for name in ('0020-boe-scale', '0023-boe-rejoin', '0024-boe-late',
+                 '0025-boe-sync', '0025-rc4-cadence', '0025-rc5-flip'):
+        apply(gop, src / (name + '.patch'))
+    for name in ('BoeFlip.h', 'BoeScan.inc'):
+        require(not (gop / name).exists(), 'Unexpected file in display sources')
+        shutil.copyfile(src / name, gop / name)
 
 
 def main():
@@ -119,12 +143,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('output', type=Path, help='new directory OUT, not an existing tree')
     p.add_argument('--mirror', type=Path, help='offline Git mirrors named unixnu-y700-gen3 and GopFramebuffer')
+    p.add_argument('--media', action='store_true', help='include 0025 audio, buttons and backlight changes')
     p.add_argument('--usb', action='store_true', help='include experimental system-wide PM and USB changes')
-    p.add_argument('--display', choices=['cpu','tiles','direct','motion'], default='cpu')
+    p.add_argument('--display', choices=['cpu','tiles','direct','motion','rc5'], default='cpu')
     p.add_argument('--worker', type=Path, help='locally built and signed arm64e boe-present executable')
     a = p.parse_args()
-    advanced = a.display in ('direct','motion')
-    require(advanced == bool(a.worker), 'Only direct and motion require --worker')
+    advanced = a.display in ('direct','motion','rc5')
+    require(advanced == bool(a.worker), 'Select --worker for direct, motion or rc5 only')
     out = a.output.expanduser().absolute()
     require(not out.exists() and not out.is_symlink(), 'Choose a new output directory')
     require(not out.resolve().is_relative_to(HERE), 'Keep local builds outside the public repository')
@@ -133,7 +158,8 @@ def main():
     device, gop = out / 'device', out / 'GopFramebuffer'
     checkout(device, DEVICE, a.mirror)
     checkout(gop, GOP, a.mirror)
-    stage_device(device, a.usb)
+    stage_device(device, a.usb, a.media)
+    rc5_worker(device, out / 'worker-rc5')
     stage_gop(device, gop)
     if a.display != 'cpu':
         tiles(device, gop)
@@ -145,11 +171,13 @@ def main():
             tmp = Path(work)
             code = bytes.fromhex(info['cdhash'])
             src = present(device, gop, code, tmp)
-            if a.display == 'motion':
+            if a.display in ('motion','rc5'):
                 before = motion(src, gop, info, tmp)
                 shutil.copytree(before, out / 'baseline-0017')
+                if a.display == 'rc5':
+                    rc5_display(src, gop)
         (out / 'worker.local.json').write_text(json.dumps(info, indent=2)+'\n')
-    (out / 'profile.json').write_text(json.dumps(dict(display=a.display, usb=a.usb), indent=2)+'\n')
+    (out / 'profile.json').write_text(json.dumps(dict(display=a.display, usb=a.usb, media=a.media), indent=2)+'\n')
     print('Source ready:', out)
     print('No images were built. Storage is unbound. USB experimental:', a.usb)
 

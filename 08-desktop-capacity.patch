@@ -1,0 +1,326 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Source: BOE desktop utilities and offline capacity planner. No device identities.
+
+diff --git a/apps/boe-session/keyboard-launcher.sh b/apps/boe-session/keyboard-launcher.sh
+new file mode 100644
+index 0000000..f48124d
+--- /dev/null
++++ b/apps/boe-session/keyboard-launcher.sh
+@@ -0,0 +1,35 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Install in the Finder session. Never toggle, close or request control of another application.
++set -eu
++PATH=/usr/bin:/bin:/usr/sbin:/sbin
++export PATH
++umask 077
++desk="$HOME/Desktop"
++out="$desk/屏幕键盘.app"
++[ "$(id -u)" = 501 ] && [ "$(stat -f "%u" /dev/console)" = 501 ] || exit 65
++[ -d "$desk" ] && [ ! -L "$desk" ] && [ "$(stat -f "%u" "$desk")" = 501 ] || exit 66
++[ ! -e "$out" ] && [ ! -L "$out" ] || exit 0
++[ ! -e "$desk/屏幕键盘.command" ] && [ ! -L "$desk/屏幕键盘.command" ] || exit 0
++[ -x /private/var/ngpu/bin/boe-keyboard ] || exit 67
++stage=$(mktemp -d "$desk/.boe-osk.XXXXXXXX")
++trap 'rmdir "$stage" 2>/dev/null || :' EXIT
++/usr/bin/osacompile -o "$stage/屏幕键盘.app" <<'APPLESCRIPT'
++on run
++    try
++        -- An already enabled controller can be minimized or left off-screen by rotation.
++        -- Relaunch only this user's keyboard panel on an explicit open, never Dwell.
++        do shell script "test \"$(id -u)\" = 501 && test \"$(stat -f %u /dev/console)\" = 501 || exit 65; k=/private/var/ngpu/bin/boe-keyboard; if \"$k\" --status && test \"$(defaults read com.apple.universalaccess dwellEnabled 2>/dev/null || echo 0)\" = 0; then p=$(pgrep -u 501 -f '^/System/Library/Input Methods/Assistive Control[.]app/Contents/MacOS/Assistive Control( |$)' || :); case \"$p\" in *[!0-9]*|'') : ;; *) /bin/kill -TERM \"$p\" 2>/dev/null || :; sleep 1 ;; esac; fi"
++        do shell script "/private/var/ngpu/bin/boe-keyboard --show || (sleep 1; /private/var/ngpu/bin/boe-keyboard --show)"
++        do shell script "running() { /usr/bin/pgrep -u 501 -f '^/System/Library/Input Methods/Assistive Control[.]app/Contents/MacOS/Assistive Control( |$)' >/dev/null; }; running || /usr/bin/open -b com.apple.inputmethod.AssistiveControl || :; sleep 1; running"
++    on error
++        do shell script "sleep 1; (/private/var/ngpu/bin/boe-keyboard --status && /usr/bin/pgrep -u 501 -f '^/System/Library/Input Methods/Assistive Control[.]app/Contents/MacOS/Assistive Control( |$)' >/dev/null) || /usr/bin/open 'x-apple.systempreferences:com.apple.preference.universalaccess?Keyboard'"
++    end try
++end run
++APPLESCRIPT
++[ -x "$stage/屏幕键盘.app/Contents/MacOS/applet" ] || exit 68
++/usr/bin/codesign --verify "$stage/屏幕键盘.app"
++[ ! -L "$out" ] && [ ! -e "$out" ] || exit 69
++mv -n "$stage/屏幕键盘.app" "$out"
++test ! -e "$stage/屏幕键盘.app"
++/usr/bin/osascript -l JavaScript -e 'ObjC.import("AppKit");var a=$.NSImage.imageWithSystemSymbolNameAccessibilityDescription("keyboard","Keyboard");var p=ObjC.unwrap($.NSHomeDirectory())+"/Desktop/屏幕键盘.app";if(!a.isNil())$.NSWorkspace.sharedWorkspace.setIconForFileOptions(a,p,0)' >/dev/null 2>&1 || :
+diff --git a/apps/boe-session/rotate.js b/apps/boe-session/rotate.js
+new file mode 100644
+index 0000000..e213bc0
+--- /dev/null
++++ b/apps/boe-session/rotate.js
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Source: TB321FU apps/turn-screen and the private 0022 one-panel rotation helper.
++// Use the current console owner's GUI session. No display-mode or input edits.
++function run(argv) {
++    ObjC.import("Foundation");
++    ObjC.import("CoreGraphics");
++    if (argv.length !== 1 || ["read","restore","toggle","0","90","180","270"].indexOf(argv[0]) < 0)
++        throw Error("Choose read, restore, toggle or a quarter turn");
++    if (!$.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/MonitorPanel.framework").load)
++        throw Error("MonitorPanel unavailable");
++    function panel() {
++        const list = $.NSClassFromString("MPDisplayMgr").alloc.init.displays;
++        if (Number(list.count) !== 1) throw Error("Expected one panel");
++        return list.objectAtIndex(0);
++    }
++    function read() {
++        const d = $.CGMainDisplayID();
++        const m = $.CGDisplayCopyDisplayMode(d);
++        const ui = Number(panel().orientation);
++        const actual = Number($.CGDisplayRotation(d));
++        const w = Number($.CGDisplayModeGetPixelWidth(m));
++        const h = Number($.CGDisplayModeGetPixelHeight(m));
++        return {ui:ui,actual:actual,w:w,h:h};
++    }
++    function matches(s, a) {
++        const wide = a === 90 || a === 270;
++        return s.ui === a && s.actual === a && s.w > 0 && s.h > 0 && (wide ? s.w > s.h : s.h > s.w);
++    }
++    const before = read();
++    if (argv[0] === "read") return JSON.stringify(before);
++    // Toggling from either inverted orientation returns to boot landscape.
++    const goal = argv[0] === "toggle" ? (matches(before,90) ? 0 : 90)
++               : argv[0] === "restore" ? 90 : Number(argv[0]);
++    if (matches(before,goal)) return goal;
++    function apply(a) {
++        panel().setOrientation(a);
++        let stable = 0;
++        for (let i=0; i<24; ++i) {
++            delay(0.25);
++            if (matches(read(),a)) { if (++stable === 2) return true; }
++            else stable = 0;
++        }
++        return false;
++    }
++    if (apply(goal)) return goal;
++    // A stale preference can match the goal while scanout is still rotated.
++    // A deliberate Restore may pass through portrait once. Never loop.
++    if (argv[0] === "restore" && read().ui === 90 && apply(0) && apply(90)) return 90;
++    throw Error("The panel and compositor did not agree on rotation");
++}
+diff --git a/apps/boe-session/test-rotate.cjs b/apps/boe-session/test-rotate.cjs
+new file mode 100644
+index 0000000..cdfef99
+--- /dev/null
++++ b/apps/boe-session/test-rotate.cjs
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Simulate a single panel, stale UI preferences and a failed compositor update.
++const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict")
++let actual = 0, ui = 0, count = 1, locked = false, stale = false
++const writes = []
++const panel = {
++    get orientation() { return ui },
++    setOrientation(a) {
++        writes.push(a)
++        if (a !== ui || !stale) {
++            ui = a
++            if (!locked) actual = a
++        }
++    }
++}
++const env = {ObjC: {import() {}}, delay() {}, $: {
++    NSBundle: {bundleWithPath() {return {load:true}}},
++    NSClassFromString() {return {alloc:{init:{displays:{
++        get count() { return count },
++        objectAtIndex(n) { assert.equal(n, 0); return panel }
++    }}}}},
++    CGMainDisplayID() { return 1 },
++    CGDisplayCopyDisplayMode() { return actual },
++    CGDisplayRotation() { return actual },
++    CGDisplayModeGetPixelWidth(m) { return m % 180 ? 2560 : 1600 },
++    CGDisplayModeGetPixelHeight(m) { return m % 180 ? 1600 : 2560 }
++}}
++vm.runInNewContext(fs.readFileSync(__dirname + "/rotate.js","utf8"), env)
++const run = name => env.run([name])
++assert.equal(JSON.parse(run("read")).w,1600)
++assert.equal(run("restore"),90)
++assert.equal(run("restore"),90)
++assert.deepEqual(writes,[90])
++for (const angle of [0,90,180,270]) assert.equal(run(String(angle)),angle)
++assert.equal(run("toggle"),90)
++actual=0; stale=true
++assert.equal(run("restore"),90)
++assert.deepEqual(writes.slice(-3),[90,0,90])
++locked=true
++assert.throws(()=>run("toggle"))
++const before=writes.length
++count=2
++assert.throws(()=>run("restore"))
++assert.throws(()=>run("45"))
++assert.equal(writes.length,before)
++console.log("PASS orientation readback, stale preference, failed switch and multiple panels")
+diff --git a/scripts/boe-capacity.py b/scripts/boe-capacity.py
+new file mode 100644
+index 0000000..b25d86e
+--- /dev/null
++++ b/scripts/boe-capacity.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Read-only BOE installation planner. Source: UniXNU seed-data-grow.py,
++packed_ramdisk.py, ShengUfs NativeUfs.cpp and RamBlock PersistOverlay.h.
++Inputs are local files. This does not probe a device, resize APFS or permit flashing.
++"""
++import argparse
++import hashlib
++import json
++from pathlib import Path
++import struct
++
++BLOCK = 4096
++GIB = 1 << 30
++UNIT = GIB // BLOCK
++RESERVE = UNIT                 # NativeUfs default, includes the log and export area
++GUARD = 1024                   # NativeUfs root separation in 4 KiB blocks
++
++
++def require(condition, reason):
++    if not condition:
++        raise ValueError(reason)
++
++
++def regular(path):
++    require(path.is_file() and not path.is_symlink(), 'expected an offline regular file')
++    return path.stat().st_size
++
++
++def root_size(path):
++    size = regular(path)
++    with path.open('rb') as handle:
++        h = handle.read(BLOCK)
++    require(len(h) == BLOCK and h[:8] == b'SHNGROOT' and
++            struct.unpack_from('<Q', h, 16)[0] == size and
++            hashlib.sha256(h[:4064]).digest() == h[4064:], 'invalid SHNGROOT manifest')
++    return size
++
++
++def seed_size(path):
++    size = regular(path)
++    require(48 <= size <= 256 << 20, 'bad packed seed length')
++    with path.open('rb') as handle:
++        fmt, ver, block, logical, n = struct.unpack('<8sIIQQ', handle.read(32))
++        require((fmt, ver, block) == (b'DBRDISK1', 1, BLOCK) and 0 < n <= 65536 and
++                32 + n * 16 <= size and 0 < logical <= 1 << 40 and logical % BLOCK == 0,
++                'unsupported DBRDISK1 header')
++        cursor, end = 32 + n * 16, 0
++        for i in range(n):
++            at, length = struct.unpack('<QQ', handle.read(16))
++            require((i or at == 0) and end <= at and length > 0 and
++                    (at | length) % BLOCK == 0 and at + length <= logical, 'bad seed extent')
++            end, cursor = at + length, cursor + length
++        require(cursor == size, 'seed extents do not cover packed input')
++        nx = handle.read(BLOCK)
++    magic, page, count = struct.unpack_from('<4sIQ', nx, 32)
++    require(magic == b'NXSB' and page == BLOCK and 0 < count and
++            0 <= logical - page * count <= 64 << 20, 'APFS size disagrees with packed seed')
++    return logical, page * count
++
++
++def userdata(report):
++    parts = report['selected_partitions']
++    require(report['crc_verified'] is True and report['block_bytes'] == BLOCK and
++            set(parts) == {'userdata'} and report['unixnu_present'] is False and
++            report['unixnu_ext_present'] is False, 'expected exclusive BOE GPT report')
++    first, last = (parts['userdata'][k] for k in ('first_lba', 'last_lba'))
++    require(all(type(i) is int for i in (first, last, report['sectors'])) and
++            1 < first <= last < report['sectors'] - 1, 'invalid userdata bounds')
++    return last - first + 1
++
++
++def meta(pages):
++    return 1 + (pages + 8 * BLOCK - 1) // (8 * BLOCK)
++
++
++def plan(blocks, root_bytes, seed_bytes):
++    require(all(type(i) is int and i > 0 for i in (blocks, root_bytes, seed_bytes))
++            and seed_bytes % BLOCK == 0, 'invalid lengths')
++    root = (root_bytes + BLOCK - 1) // BLOCK
++    pages = seed_bytes // BLOCK
++    end = blocks - RESERVE
++    old_start = end - pages - meta(pages)
++    require(old_start >= root + GUARD, 'current seed does not fit')
++    available = end - root - GUARD
++    whole = available // UNIT
++    while whole and whole * UNIT + meta(whole * UNIT) > available:
++        whole -= 1
++    # Match seed-data-grow --auto. One whole GiB beyond the UFS guard.
++    target = (whole - 1) * UNIT
++    require(pages < target <= (1 << 40) // BLOCK, 'no supported growth with safety margin')
++    new_start = end - target - meta(target)
++    # A separate, experimental mapping would keep all old payload pages in place,
++    # leaving the old header/bitmap allocated. No existing BOE driver enables this.
++    split_start = old_start - (target - pages) - meta(target)
++    require(new_start >= root + GUARD + UNIT, 'insufficient fresh-install margin')
++    return dict(userdata_bytes=blocks * BLOCK, root_region_bytes=root * BLOCK,
++                tail_reserve_bytes=RESERVE * BLOCK, root_guard_bytes=GUARD * BLOCK,
++                old_data_bytes=seed_bytes, old_metadata_bytes=meta(pages) * BLOCK,
++                unassigned_bytes=(old_start - root) * BLOCK,
++                clean_target_gib=target // UNIT, clean_data_bytes=target * BLOCK,
++                gain_bytes=(target - pages) * BLOCK, new_metadata_bytes=meta(target) * BLOCK,
++                clean_gap_bytes=(new_start - root) * BLOCK,
++                split_gap_bytes=(split_start - root) * BLOCK,
++                split_has_margin=split_start >= root + GUARD + UNIT,
++                requires_new_seed=True, old_store_compatible=False, ready_to_flash=False)
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    for opt in ('gpt', 'root', 'seed'):
++        p.add_argument('--' + opt, required=True, type=Path)
++    p.add_argument('--grown', type=Path, help='optionally check a separately grown local template')
++    a = p.parse_args()
++    require(regular(a.gpt) <= 1 << 20, 'expected small GPT report')
++    original, apfs = seed_size(a.seed)
++    result = plan(userdata(json.loads(a.gpt.read_bytes())), root_size(a.root), original)
++    result['source_apfs_bytes'] = apfs
++    result['grown_template_checked'] = False
++    if a.grown:
++        logical, apfs = seed_size(a.grown)
++        require(logical == result['clean_data_bytes'], 'unexpected grown seed size')
++        result.update(grown_template_checked=True, grown_apfs_bytes=apfs)
++    print(json.dumps(result, indent=2))
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/storage/test-capacity.py b/tests/storage/test-capacity.py
+new file mode 100644
+index 0000000..24be553
+--- /dev/null
++++ b/tests/storage/test-capacity.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Synthetic geometry tests. Never inspect the host disk or read a real GPT."""
++from pathlib import Path
++import runpy
++
++assert __debug__
++m = runpy.run_path(str(Path(__file__).resolve().parents[2]/'scripts/boe-capacity.py'))
++block, unit, gib = m['BLOCK'], m['UNIT'], m['GIB']
++report = dict(crc_verified=True, block_bytes=block, unixnu_present=False,
++              unixnu_ext_present=False, sectors=230*unit,
++              selected_partitions={'userdata':dict(first_lba=unit, last_lba=225*unit-1)})
++assert m['userdata'](report) == 224*unit
++for field in ('unixnu_present', 'unixnu_ext_present', 'crc_verified'):
++    try:
++        m['userdata']({**report, field: not report[field]})
++    except ValueError:
++        continue
++    raise AssertionError(field)
++for i in range(1024):
++    n = 224*unit + i*4093
++    p = m['plan'](n, 20*gib, 128*gib)
++    assert p['clean_gap_bytes'] >= gib + m['GUARD']*block
++    assert p['clean_gap_bytes'] < 2*gib + (m['GUARD']+9)*block
++    assert p['requires_new_seed'] and not p['old_store_compatible'] and not p['ready_to_flash']
++    assert p['clean_data_bytes'] == p['clean_target_gib']*gib
++    assert p['clean_gap_bytes'] + p['new_metadata_bytes'] + p['clean_data_bytes'] + 21*gib == n*block
++try:
++    m['plan'](130*unit, 20*gib, 128*gib)
++except ValueError:
++    pass
++else:
++    raise AssertionError('accepted an overlapping store')
++print('PASS capacity planner, 1024 synthetic sizes, margin and incompatible layouts')

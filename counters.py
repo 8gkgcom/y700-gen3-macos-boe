@@ -15,12 +15,13 @@ rules = {
     "pm": r"tb321fu usb-host: root power (\d+) wanted (\d+) controller capabilities (\w+)",
     "connected": r"tb321fu usb-host: last connected parent (\d+) power (\d+) wanted (\d+) ports (\d+) on (\d+) cmd (\w+) sts (\w+) vote (\w+) usable (\w+)",
     "wake": r"tb321fu usb-host: wake (\d+), power (\d+) wanted (\d+), vote (\w+) device (\w+)",
+    "deferred": r"tb321fu usb-host: deferred PM ([1-4]) mask ([1-3]) clamp (\w+) usable (\w+)",
     "provider": r"tb321fu usb-host: provider register (\w+) request (\w+) plane (\d+) power (\d+) wanted (\d+) polls (\d+)",
     "controller": r"tb321fu usb-host: PM plane (\d+) power (\d+) wanted (\d+) busy (\d+), ports (\d+) on (\d+), command writes (\d+) run (\d+), requests (\d+)",
     "regs": r"tb321fu usb-host: port (\w+), link \w+, woken \d+, command (\w+), status (\w+), line \d+(?: \(shut: not ours\))?, rings (\d+) (\d+) (\d+), bank fault (\w+)",
     "hid": r"BOE session: seat \w+ usb ([2576]) auto [01] root \d+ ctl (\d+) ports (\d+) devices (\d+) interfaces (\d+) hubs (\d+) hid (\d+) keyboard (\d+) mouse (\d+) drivers (\d+)",
     "returned": r"tb321fu usb-host: host mode ended, the console has the port again",
-    "refused": r"tb321fu usb: host mode(?:, USB 2 only)?: role changed",
+    "refused": r"tb321fu usb: host mode(?:, USB 2 only|, plug turned)?: role changed",
 }
 rules={k:re.compile(v+r'(?!\w)') for k,v in rules.items()}
 
@@ -42,11 +43,18 @@ def summary(events):
     def rows(k): return [data for name,data in events if name==k]
     def high(k,n): return max((s[n] for s in rows(k)),default=None)
     latest=None
+    pm=None
+    if rows('deferred'):
+        attempt,mask,clamp,usable=rows('deferred')[-1]
+        pm=dict(attempt=attempt,clamp=clamp if mask & 1 else None,
+                usable=usable if mask & 2 else None)
     if rows('connected'):
         parent,power,wanted,n,on,cmd,sts,vote,usable=rows('connected')[-1]
         latest=dict(parent=parent,power=power,wanted=wanted,ports=n,powered=on,
-                    run_bit=bool(cmd&1 and cmd!=0xffffffff),halted=bool(sts&1),vote=vote,usable=usable)
+                    run_bit=bool(cmd&1) if cmd!=0xffffffff else None,
+                    halted=bool(sts&1) if sts!=0xffffffff else None,vote=vote,usable=usable)
     return dict(events=len(events),cold_open_confirmed=any(s[1:]==[0,2] for s in rows('cold')),
+                last_deferred_pm=pm,
                 last_connected=latest,wake_attempt=high('wake',0),
                 root_state=high('pm',0),controller_state=high('controller',1),run_writes=high('controller',7),
                 running_samples=sum(bool(cmd&1 and not sts&1 and not fault and cmd!=0xffffffff and sts!=0xffffffff)

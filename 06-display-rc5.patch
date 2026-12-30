@@ -1,0 +1,3446 @@
+TB321FU BOE 0020–0025 RC5 · 2026-12-30
+Incremental display sources and synthetic tests. Preserve per-file SPDX and source notices.
+
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0020-boe-scale.patch b/patches/boe-graphics/present/output/motion/rc5/0020-boe-scale.patch
+new file mode 100644
+index 0000000..ca5d7dd
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0020-boe-scale.patch
+@@ -0,0 +1,126 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: BOE 0019, local landscape scaled swap and TB321FU Pointer.cpp.
++
++--- a/NativeLegacyRequest.h
+++++ b/NativeLegacyRequest.h
++@@ -197,13 +197,42 @@
++     return 0xff000000U | (rv << 16) | (gv << 8) | bv;
++ }
++ 
++-// BOE desktop: the compositor can switch to a 4:5 RGhA image after login.
++-// This path expands into the existing native framebuffer. No display controller changes.
+++// BOE 0020. The system sees the requested viewport even though the GOP fills
+++// the physical panel. Pointer.cpp maps the fingers back into that viewport.
+++static inline int boe_viewport(uint32_t width,uint32_t height,const uint32_t *r) {
+++    return width == 1600 && height == 2560 && r[0] <= width/20 && r[1] <= height/20 &&
+++           r[2] >= width/10*9 && r[3] >= height/10*9 && r[2] <= width-r[0] && r[3] <= height-r[1];
+++}
+++static inline int boe_fast_scale(uint32_t w,uint32_t h) {
+++    return w == 1280 && h == 2048;
+++}
+++// No cropped sources, arbitrary pitches, or planes. A scalar safety path
+++// handles panel-shaped RGhA modes that do not fit the fixed GPU program.
+++static inline int boe_scale_layout(uint32_t w,uint32_t h,uint64_t stride) {
+++    if(w<800 || w>2240 || h<1280 || h>3584 || (w==1600 && h==2560))return 0;
+++    return w*8 <= h*5+8 && h*5 <= w*8+8 && !(stride&7) &&
+++           stride>=w*8 && stride<=65536 && stride*h<=(64ULL<<20);
+++}
++ static inline int boe_source(uint32_t width, uint32_t height, const uint32_t *from, const uint32_t *to,
++     uint64_t sw, uint64_t sh, uint32_t format, uint32_t planes, uint64_t stride) {
++-    return width == 1600 && height == 2560 && !from[0] && !from[1] && from[2] == 1280 && from[3] == 2048 &&
++-           !to[0] && !to[1] && to[2] == width && to[3] == height && sw == 1280 && sh == 2048 &&
++-           format == 0x52476841 && !planes && !(stride & 7) && stride >= 1280*8 && stride <= UINT32_MAX/2048;
+++    return from && to && !from[0] && !from[1] && sw == from[2] && sh == from[3] &&
+++           format == 0x52476841 && !planes && boe_viewport(width,height,to) &&
+++           boe_scale_layout(from[2],from[3],stride);
+++}
+++// One aligned 32-bit store per GOP pixel. Never read device memory. The
+++// successful path for 1280x2048 stays in the 0019 worker or the tiled copier.
+++static inline int boe_safe_scale(volatile void *dst,uint64_t capacity,uint64_t rowBytes,
+++    const void *src,uint64_t allocation,uint64_t stride,uint32_t w,uint32_t h,const uint8_t *table) {
+++    if(!dst || !src || !table || ((uintptr_t)dst&3) || ((uintptr_t)src&7) || (rowBytes&3) ||
+++       !boe_scale_layout(w,h,stride) || !native_legacy_surface_bounds(w,h,stride,allocation,allocation) ||
+++       !native_legacy_surface_bounds(1600,2560,rowBytes,capacity,capacity))return 0;
+++    for(uint32_t y=0;y<2560;++y) {
+++        const uint32_t sy=((2*y+1)*h)/5120;
+++        const uint64_t *in=(const uint64_t *)((const uint8_t *)src+sy*stride);
+++        volatile uint32_t *out=(volatile uint32_t *)((volatile uint8_t *)dst+y*rowBytes);
+++        for(uint32_t x=0;x<1600;++x)out[x]=native_legacy_half_pixel(in[((2*x+1)*w)/3200],table);
+++    }
+++    return 1;
++ }
++ static inline int boe_expand_valid(volatile void *dst, uint64_t dstBytes, uint64_t dstStride,
++     const void *src, uint64_t srcBytes, uint64_t srcStride, const uint8_t *table) {
++--- a/NativeLegacyDisplay.cpp
+++++ b/NativeLegacyDisplay.cpp
++@@ -1023,7 +1023,20 @@
++         }
++         const uint64_t flushStart=halfClock();
++         uint64_t mapEnd=flushStart,copyStart=halfClock();
++-        if(!tryTiles(source,allocation,sourceStride,rowBytes,width,height,expand,mapEnd-mapStart)) {
+++        const bool scalar=expand && !boe_fast_scale(width,height);
+++        if(scalar) {
+++            halfValid=false;lastTiled=false;shadowValid=false;
+++            if(!boe_scale_layout(width,height,sourceStride) || allocation<sourceStride*height) {
+++                OSSafeReleaseNULL(source);return kIOReturnBadArgument;
+++            }
+++            flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)(sourceStride*height),false);
+++            mapEnd=halfClock();copyStart=halfClock();
+++            if(!boe_safe_scale(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+++               bootMapping->getLength(),rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+++               allocation,sourceStride,width,height,halfTable())) {
+++                OSSafeReleaseNULL(source);return kIOReturnBadArgument;
+++            }
+++        } else if(!tryTiles(source,allocation,sourceStride,rowBytes,width,height,expand,mapEnd-mapStart)) {
++             // A mode switch or failed worker invalidates the previous path's view of the screen.
++             if(lastTiled){halfValid=false;lastTiled=false;}
++             // With helpers every thread flushes the rows it is about to read.
++@@ -1043,7 +1056,7 @@
++                 OSSafeReleaseNULL(source);halfValid=false;return kIOReturnBadArgument;
++             }
++         }
++-        if(expand) {
+++        if(expand && !scalar) {
++             static bool first=true;
++             if(first) {first=false;printf("native BOE: desktop 1280x2048 to 1600x2560 copied\n");}
++         }
++@@ -1143,7 +1156,8 @@
++         // This worker runs after halfWrote() and outside the display work-loop gate.
++         IOReturn result=kIOReturnSuccess;
++         bool posted=false;
++-        if(frame.boeFence && bootMapping && halfOfferFormat()==NGP_RGBA16F_ENCODED &&
+++        if((!frame.expand || boe_fast_scale(frame.width,frame.height)) &&
+++           frame.boeFence && bootMapping && halfOfferFormat()==NGP_RGBA16F_ENCODED &&
++            boe_present_frame(frame.memory,frame.sourceStride,frame.width,frame.height,bootMapping,frame.rowBytes,halfTable())) {
++             posted=true;
++             halfValid=false;lastTiled=false;shadowValid=false;
++@@ -1587,7 +1601,7 @@
++                     // twentieth on the panel (36,103 1528 by 2443), whatever the underscan setting. The panel shows it whole instead.
++                     const bool inset=offset==kRequestRect1 && rect[0]<=width/20 && rect[1]<=height/20 && rect[2]>=width/10*9 && rect[3]>=height/10*9 &&
++                         rect[2]<=width-rect[0] && rect[3]<=height-rect[1];
++-                    if(whole || inset)picture=uint64_t(rect[0])<<48|uint64_t(rect[1])<<32|uint64_t(rect[2])<<16|rect[3];
+++                    if(offset==kRequestRect1 && (whole || inset))picture=uint64_t(rect[0])<<48|uint64_t(rect[1])<<32|uint64_t(rect[2])<<16|rect[3];
++                     rectangles=rectangles && (whole || inset || (offset==kRequestRect0 && expand));
++                 }
++                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
++@@ -1602,8 +1616,19 @@
++                        memory && memory->metaCast("IOMemoryDescriptor") &&
++                        native_legacy_surface_bounds(from[2],from[3],native_legacy_surface_stride(surface),
++                            native_legacy_surface_allocation(surface),memory->getLength())) {
++-                        reason=0;accepted=true;native_legacy_picture=picture;
+++                        reason=0;accepted=true;
+++                        // Keep the requested touch space, not the smaller source size.
+++                        // The fixed full-panel scanout never changes with the scale.
++                         native_legacy_shown=uint64_t(width)<<16|height;
+++                        native_legacy_picture=picture;
+++                        static uint64_t prevTarget=0,prevSource=0;
+++                        static unsigned reports=0;
+++                        const uint64_t srcSize=uint64_t(from[2])<<32|from[3];
+++                        if(reports<24 && (prevTarget!=picture || prevSource!=srcSize)) {
+++                            ++reports;prevTarget=picture;prevSource=srcSize;
+++                            printf("BOE20 viewport %u %u %u %u %u %u path %u\n",from[2],from[3],
+++                                   to[0],to[1],to[2],to[3],expand?(boe_fast_scale(from[2],from[3])?1U:2U):0U);
+++                        }
++                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
++                     } else {
++                         if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0023-boe-rejoin.patch b/patches/boe-graphics/present/output/motion/rc5/0023-boe-rejoin.patch
+new file mode 100644
+index 0000000..f78ec11
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0023-boe-rejoin.patch
+@@ -0,0 +1,135 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: TB321FU BOE 0022 held-frame presenter and on-device counters.
++
++--- a/NativeGOPPresenter.cpp
+++++ b/NativeGOPPresenter.cpp
++@@ -49,6 +49,8 @@
++             uint64_t stride;uint32_t width,height,format;} swap={};
++     uint64_t swapSequence=0;
++     bool disabled=false,finished=false;
+++    bool retryClosed=false,quarantined=false;
+++    unsigned transient=0,joins=0;
++     int outcome=0;
++     IOMemoryDescriptor *output=nullptr;
++     void *boeShadow=nullptr;
++@@ -126,6 +128,17 @@
++ static uint64_t staged,deltas,proofs,direct,bad,checked,changed,directWait,directCheck;
++ static uint64_t blockBytes,blockCheck,blockWrite;
++ static uint64_t boeNative,boeScaled,boeWait,boeWrite,boeRejected;
+++// Retain the last failure in periodic stats. The one-shot event may have rolled off.
+++static uint64_t boeLastFault,boeLastWait,boeRejoin,boeRecovered,boeStale;
+++static bool boeCanRejoin(bool closed,bool quarantine,unsigned joins,bool busy) {
+++    return closed && !quarantine && joins<2 && !busy;
+++}
+++static bool boeCanRetry(int status,bool delivered,bool done,int result,unsigned route,unsigned failures) {
+++    if(failures>=2)return false;
+++    if(status==91 && !delivered && !done)return true;
+++    // Failed staging samples never reach the panel. Discard the entire frame.
+++    return !route && done && !result && (status==93 || status==94);
+++}
++ extern "C" int proc_getcdhash(struct proc *,unsigned char *);
++ extern "C" void *get_bsdtask_info(task_t);
++ static bool boeAllowed(task_t task) {
++@@ -184,10 +197,21 @@
++     if(status!=kIOReturnSuccess){input->release();return status;}
++     IOMemoryMap *map=input->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++     IOLockLock(gate);
++-    if(!map || !map->getVirtualAddress() || map->getLength()!=boeSize || !online || disabled || output) {
+++    // Only the exclusive, admitted client can get here. A previous client must
+++    // have completed stop(), released its mappings and drained every offer.
+++    const bool busy=swap.offered || swap.delivered || swap.memory || swap.map || gpuClient || output || mapping;
+++    if(!map || !map->getVirtualAddress() || map->getLength()!=boeSize || !online || busy ||
+++       (disabled && !boeCanRejoin(retryClosed,quarantined,joins,busy))) {
++         IOLockUnlock(gate);OSSafeReleaseNULL(map);
++         input->complete(kIODirectionIn);input->release();return kIOReturnNotReady;
++     }
+++    if(disabled) {
+++        ++joins;++boeRejoin;
+++        targetGranted=targetReady=proved=false;
+++        sinceShadow=0;shadowEpoch=0;shadowPhysical=shadowTransfers=shadowAddress=0;
+++        transient=0;finished=false;outcome=0;disabled=false;
+++    }
+++    retryClosed=false;
++     output=input;mapping=map;result->bytes=boeSize;result->sequence=0;
++     IOLockUnlock(gate);return kIOReturnSuccess;
++ }
++@@ -215,7 +239,8 @@
++     const bool pilot=staged>=2 && boeShadow && physical && physical==shadowPhysical &&
++         boeCompare(sinceShadow,before,shadowEpoch,scan->getVirtualAddress(),shadowAddress,native_gop_transfers,shadowTransfers);
++     const unsigned route=!eligible?0u:proved?2u:pilot?1u:0u;
++-    clock_interval_to_deadline(route?250:(boeNative+boeScaled?80:200),kMillisecondScale,&deadline);
+++    // First-use imports of the next swap buffer can be cold too.
+++    clock_interval_to_deadline(route?250:(sinceShadow<2 && !proved?200:80),kMillisecondScale,&deadline);
++     m->retain();finished=false;outcome=91;
++     swap={true,false,++swapSequence,nullptr,m,nullptr,pitch,w,h,(route<<8)|NGP_RGBA16F_ENCODED};
++     IOLockWakeup(gate,&swap,false);
++@@ -308,8 +333,17 @@
++         __asm__ volatile("dsb sy" ::: "memory");
++     } else if(!status)status=96;
++     if(status) {
++-        disabled=true;++boeRejected;boeLine(9,(uint32_t)status,waited);
+++        boeLastFault=(uint32_t)status;boeLastWait=waited;
+++        ++boeRejected;boeLine(9,(uint32_t)status,waited);
+++        proved=false;sinceShadow=0;
+++        if(online && !disabled && boeCanRetry(status,frame.delivered,finished,outcome,route,transient)) {
+++            ++transient;++boeRecovered;
+++        } else {
+++            if(frame.delivered && !finished){quarantined=true;++boeStale;}
+++            disabled=true;
+++        }
++     } else {
+++        transient=0;
++         if(w==1600)++boeNative;else ++boeScaled;
++         boeWait+=waited;boeWrite+=boeUs(start);
++         if(boeNative+boeScaled<=10 || !((boeNative+boeScaled)%32))boe_present_report();
++@@ -334,6 +368,7 @@
++     boeLine(5,staged,deltas,proofs,direct,bad);
++     boeLine(6,checked,changed,directWait,directCheck);
++     boeLine(7,boeNative,boeScaled,boeWait,boeWrite,boeRejected);
+++    boeLine(11,boeLastFault,boeLastWait,boeRejoin,boeRecovered,boeStale);
++ }
++ 
++ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out) {
++@@ -370,7 +405,9 @@
++     }
++     if(!online || disabled) {IOLockUnlock(gate);return kIOReturnNotReady;}
++     native_gop_wait_reasons[3]=native_gop_wait_reasons[3]+1;
++-    swap.delivered=true;
+++    // The helper is busy until it explicitly waits again. A new surface
+++    // arriving in between must take the CPU path instead of waiting for it.
+++    swap.delivered=true;gpuClient=false;
++     IOMemoryDescriptor *memory=swap.memory;memory->retain();
++     const uint64_t sequence=swap.sequence,stride=swap.stride;const uint32_t width=swap.width,height=swap.height,format=swap.format;
++     IOMemoryMap *map=nullptr;uint32_t id=0;
++@@ -383,6 +420,10 @@
++         map=memory->createMappingInTask(task,0,kIOMapAnywhere);
++         if(map && map->getVirtualAddress()) {
++             IOLockLock(gate);
+++            if(!online || disabled || !swap.offered || swap.sequence!=sequence) {
+++                IOLockUnlock(gate);map->release();memory->release();
+++                return kIOReturnNotReady;
+++            }
++             Kept *victim=&kept[0];
++             for(Kept &k:kept) {if(!k.map) {victim=&k;break;} if(k.used<victim->used)victim=&k;}
++             Kept old=*victim;
++@@ -421,7 +462,9 @@
++ void NativeGOPPresenter::abandonSwap() {
++     if(!gate)return;
++     IOLockLock(gate);
++-    disabled=true;gpuClient=false;
+++    if(swap.offered && swap.delivered && !finished)quarantined=true;
+++    disabled=true;gpuClient=false;retryClosed=false;
+++    proved=targetGranted=targetReady=false;sinceShadow=0;
++     IOMemoryMap *old=mapping;mapping=nullptr;
++     IOMemoryDescriptor *buf=output;output=nullptr;
++     IOLockWakeup(gate,&finished,false);IOLockWakeup(gate,&swap,false);
++@@ -429,6 +472,9 @@
++     // Only convert() releases the offered frame. The worker can abandon during any wait.
++     dropKept();OSSafeReleaseNULL(old);
++     if(buf){buf->complete(kIODirectionIn);buf->release();}
+++    IOLockLock(gate);
+++    retryClosed=online && !quarantined && !output && !mapping;
+++    IOLockUnlock(gate);
++ }
++ extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub) {
++     if(NativeGOPPresenter *p=OSDynamicCast(NativeGOPPresenter,presenter))p->setMemorySource(nub);
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0024-boe-late.patch b/patches/boe-graphics/present/output/motion/rc5/0024-boe-late.patch
+new file mode 100644
+index 0000000..cd2d7a6
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0024-boe-late.patch
+@@ -0,0 +1,151 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: BOE 0023 single-owner swap protocol and the observed 250870 us timeout.
++
++--- a/NativeGOPPresenter.cpp
+++++ b/NativeGOPPresenter.cpp
++@@ -41,10 +41,12 @@
++     IOLock *gate=nullptr;
++     IOService *owner=nullptr;
++     NGPMode mode={};
++-    bool online=false;
+++    // Fit the drain state in the existing object. Keep all pointers at their original offsets.
+++    // Nonzero only while waiting for the SAME still-open worker to drain one obsolete frame.
+++    uint64_t lateSequence=0;
++     IOService *memorySource=nullptr;
++     // GPU hand-off (fb-gpu=1): one offered frame at a time, from the display driver to the privileged client.
++-    bool gpuMode=false,gpuClient=false;
+++    uint64_t lateSince=0;
++     struct {bool offered,delivered;uint64_t sequence;void *display;IOMemoryDescriptor *memory;IOMemoryMap *map;
++             uint64_t stride;uint32_t width,height,format;} swap={};
++     uint64_t swapSequence=0;
++@@ -56,6 +58,7 @@
++     void *boeShadow=nullptr;
++     bool triedShadow=false;
++     bool targetGranted=false,targetReady=false,blocked=false,proved=false;
+++    uint8_t lateRoute=0,lateCount=0; // 0..2, limit checked before increment
++     unsigned sinceShadow=0;
++     uint32_t shadowEpoch=0;
++     uint64_t shadowTransfers=0, shadowAddress=0, shadowPhysical=0;
++@@ -66,10 +69,12 @@
++     struct Kept {IOMemoryDescriptor *memory;IOMemoryMap *map;task_t task;uint32_t id;uint64_t used;};
++     static constexpr unsigned kKept=6;
++     Kept kept[kKept]={};
++-    uint32_t keptId=0;uint64_t keptUse=0;
+++    uint32_t keptId=0;
+++    bool online=false,gpuMode=false,gpuClient=false;
+++    uint64_t keptUse=0;
++     void dropKept();
++     IOReturn waitSwap(task_t,uint64_t timeoutMs,NGPSwap *);
++-    IOReturn completeSwap(uint64_t sequence,int status,uint32_t route);
+++    IOReturn completeSwap(uint64_t sequence,int status,uint32_t route,IOService *sender=nullptr,task_t task=TASK_NULL);
++     void abandonSwap();
++ public:
++     bool convert(IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,IOMemoryMap *,uint64_t,const uint8_t *);
++@@ -130,6 +135,7 @@
++ static uint64_t boeNative,boeScaled,boeWait,boeWrite,boeRejected;
++ // Retain the last failure in periodic stats. The one-shot event may have rolled off.
++ static uint64_t boeLastFault,boeLastWait,boeRejoin,boeRecovered,boeStale;
+++static uint64_t boeUnpublished,boeExpired,boeLateOK,boeLateUs,boeLateReject;
++ static bool boeCanRejoin(bool closed,bool quarantine,unsigned joins,bool busy) {
++     return closed && !quarantine && joins<2 && !busy;
++ }
++@@ -138,6 +144,12 @@
++     if(status==91 && !delivered && !done)return true;
++     // Failed staging samples never reach the panel. Discard the entire frame.
++     return !route && done && !result && (status==93 || status==94);
+++}
+++// A late reply is a drain acknowledgement only. Never count or copy its frame.
+++static bool boeLateMatch(uint64_t wanted,unsigned path,uint64_t sequence,unsigned route,int status,
+++                         bool owner,bool idle,unsigned used,unsigned faults,uint64_t elapsed) {
+++    return owner && idle && wanted && wanted==sequence && route==path && path<=2 && status==0 &&
+++           used<2 && faults==0 && elapsed<=2000000;
++ }
++ extern "C" int proc_getcdhash(struct proc *,unsigned char *);
++ extern "C" void *get_bsdtask_info(task_t);
++@@ -339,7 +351,19 @@
++         if(online && !disabled && boeCanRetry(status,frame.delivered,finished,outcome,route,transient)) {
++             ++transient;++boeRecovered;
++         } else {
++-            if(frame.delivered && !finished){quarantined=true;++boeStale;}
+++            if(frame.delivered && !finished) {
+++                // waitSwap marks delivered before entering createMappingInTask (gate dropped).
+++                // Until swap.map is set under this same lock, no address has left the kernel.
+++                if(!frame.map && status==91 && online && !disabled && !quarantined) {
+++                    ++boeUnpublished; // old wait fails, existing release/rejoin policy handles it
+++                } else {
+++                    quarantined=true;++boeStale;
+++                    if(status==91 && online && !disabled && frame.map && owner && lateCount<2) {
+++                        ++boeExpired;
+++                        lateSequence=frame.sequence;lateRoute=route;lateSince=mach_absolute_time();
+++                    }
+++                }
+++            }
++             disabled=true;
++         }
++     } else {
++@@ -369,6 +393,7 @@
++     boeLine(6,checked,changed,directWait,directCheck);
++     boeLine(7,boeNative,boeScaled,boeWait,boeWrite,boeRejected);
++     boeLine(11,boeLastFault,boeLastWait,boeRejoin,boeRecovered,boeStale);
+++    boeLine(12,boeUnpublished,boeExpired,boeLateOK,boeLateUs,boeLateReject);
++ }
++ 
++ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out) {
++@@ -386,6 +411,8 @@
++         const wait_result_t woke=IOLockSleepDeadline(gate,&swap,deadline,THREAD_ABORTSAFE);
++         if(woke!=THREAD_AWAKENED) {
++             const uint64_t state=(uint64_t)swap.offered<<32|(uint64_t)swap.delivered<<33|(uint64_t)online<<34|timeoutMs<<40;
+++            // Do not advertise availability after the wait has actually ended.
+++            gpuClient=false;
++             IOLockUnlock(gate);
++             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-began,&ns);
++             const unsigned reason=woke==THREAD_TIMED_OUT?0:woke==THREAD_INTERRUPTED?1:2;
++@@ -444,8 +471,29 @@
++     out->width=width;out->height=height;out->format=format;out->reserved=id;
++     IOLockUnlock(gate);return kIOReturnSuccess;
++ }
++-IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status,uint32_t route) {
++-    IOLockLock(gate);
+++IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status,uint32_t route,IOService *sender,task_t task) {
+++    IOLockLock(gate);
+++    if(disabled && quarantined && lateSequence) {
+++        // Only completeAction on the original exclusive, signed connection can retire it.
+++        // The alternate handoff never supplies a sender. A close invalidates the pending proof.
+++        const bool same=sender && sender==owner && task && task==current_task();
+++        const bool idle=online && !finished && !gpuClient && !retryClosed && output && mapping &&
+++                        !swap.offered && !swap.delivered && !swap.map && !swap.memory && boeStale==1;
+++        const uint64_t age=boeUs(lateSince);
+++        if(!boeLateMatch(lateSequence,lateRoute,sequence,route,status,same,idle,lateCount,transient,age)) {
+++            ++boeLateReject;
+++            if(same)lateSequence=0;
+++            IOLockUnlock(gate);return kIOReturnBadArgument;
+++        }
+++        // The pinned client sends success only after waitUntilCompleted on every encoder.
+++        // No new offer until the next explicit wait. Rebuild the shadow and prove scanout anew.
+++        lateSequence=0;lateSince=0;lateRoute=0;++lateCount;
+++        ++boeLateOK;boeLateUs=age;--boeStale;
+++        targetReady=proved=false;sinceShadow=0;shadowEpoch=0;
+++        shadowPhysical=shadowTransfers=shadowAddress=0;
+++        outcome=0;quarantined=false;disabled=false;
+++        IOLockUnlock(gate);return kIOReturnSuccess;
+++    }
++     if(disabled || finished || !swap.offered || !swap.delivered || swap.sequence!=sequence || (swap.format>>8)!=route) {IOLockUnlock(gate);return kIOReturnBadArgument;}
++     finished=true;outcome=status;
++     IOLockWakeup(gate,&finished,false);
++@@ -463,6 +511,7 @@
++     if(!gate)return;
++     IOLockLock(gate);
++     if(swap.offered && swap.delivered && !finished)quarantined=true;
+++    lateSequence=0;lateSince=0;lateRoute=0;
++     disabled=true;gpuClient=false;retryClosed=false;
++     proved=targetGranted=targetReady=false;sinceShadow=0;
++     IOMemoryMap *old=mapping;mapping=nullptr;
++@@ -569,7 +618,7 @@
++     if(!client || !client->opened || !client->controller)return kIOReturnNotOpen;
++     if(a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput)return kIOReturnUnsupported;
++     NGPComplete q={};memcpy(&q,a->structureInput,sizeof(q));
++-    return client->controller->completeSwap(q.sequence,(int)q.status,q.reserved);
+++    return client->controller->completeSwap(q.sequence,(int)q.status,q.reserved,client,client->task);
++ }
++ IOReturn NativeGOPClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) {
++     static const IOExternalMethodDispatch methods[]={{modeAction,0,0,0,sizeof(NGPMode)},
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-boe-order.patch b/patches/boe-graphics/present/output/motion/rc5/0025-boe-order.patch
+new file mode 100644
+index 0000000..484a51e
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-boe-order.patch
+@@ -0,0 +1,250 @@
++SPDX-License-Identifier: MIT
++Source: optional ordered dispatches, TB321FU BOE .184.
++
++diff --git a/boe-present.mm b/boe-present.mm
++--- a/boe-present.mm
+++++ b/boe-present.mm
++@@ -9,9 +9,12 @@
++ #include <stdlib.h>
++ #include <unistd.h>
++ #include <mach/mach_time.h>
+++#include <sys/types.h>
+++#include <sys/sysctl.h>
++ #include "NativeGOPWire.h"
++ #include "NativeHalfCodes.h"
++ #include "BoeMotion.h"
+++#include "BoeOrder.h"
++ 
++ static const char shader[] = R"MSL(
++ #include <metal_stdlib>
++@@ -81,12 +84,18 @@
++     const uint64_t ticks=mach_absolute_time(),scale=1000ull*t.denom;
++     return ticks/scale*t.numer+(ticks%scale)*t.numer/scale;
++ }
+++static bool orderedProfile() {
+++    char args[4096]={};
+++    size_t size=sizeof args;
+++    return !sysctlbyname("kern.bootargs",args,&size,nullptr,0) && boe_order::profile(args,size);
+++}
++ struct Convert {
++     id<MTLDevice> device;
++     id<MTLCommandQueue> queue;
++     id<MTLComputePipelineState> pipe;
++     id<MTLComputePipelineState> integerPipe;
++     bool useInteger[2]={false,false};
+++    boe_order::Mode ordered[2]{};
++     id<MTLBuffer> codes,output;
++     uint32_t *pixels;
++     const uint32_t *lut;
++@@ -127,22 +136,34 @@
++         id<MTLBuffer> b=[device newBufferWithBytesNoCopy:ptr length:n options:MTLResourceStorageModeShared deallocator:nil];
++         return b && b.contents==ptr && b.length>=n ? b:nil;
++     }
++-    bool run(id<MTLBuffer> source,unsigned pitch,unsigned w,unsigned h,id<MTLBuffer> target,bool fast=false) {
+++    bool run(id<MTLBuffer> source,unsigned pitch,unsigned w,unsigned h,id<MTLBuffer> target,bool fast=false,bool split=false) {
++         if(!target || target.length!=bytes)return false;
++         if(fast && !integerPipe)return false;
++         if(!source || !((w==1280 && h==2048)||(w==1600 && h==2560)) ||
++            pitch<w || pitch>8192 || (uint64_t)pitch*h*8>source.length)return false;
+++        // Order at command completion, not a workgroup barrier. The bridge
+++        // does not implement memoryBarrierWithScope. Row counts respect both
+++        // grid dimensions and the lookup and integer 4:5 expansion periods.
+++        for(unsigned i=0;i<(split?3u:1u);++i) {
+++            boe_order::Band b{};
+++            if(!boe_order::slice(pitch,w,h,split,i,b) ||
+++               !dispatch(source,pitch,w,b,target,fast))return false;
+++        }
+++        return true;
+++    }
+++    bool dispatch(id<MTLBuffer> source,unsigned pitch,unsigned w,boe_order::Band b,id<MTLBuffer> target,bool fast) {
+++        const unsigned h=b.rows;
++         id<MTLCommandBuffer> cmd=[queue commandBuffer];
++         id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
++         if(!enc)return false;
++         const uint32_t shape[4]={pitch,w,h,0};
++         [enc setComputePipelineState:(fast ? integerPipe : pipe)];
++-        [enc setBuffer:source offset:0 atIndex:0];
++-        [enc setBuffer:target offset:0 atIndex:1];
+++        [enc setBuffer:source offset:b.input atIndex:0];
+++        [enc setBuffer:target offset:b.output atIndex:1];
++         if(!fast)[enc setBuffer:codes offset:0 atIndex:2];
++         [enc setBytes:shape length:sizeof shape atIndex:3];
++         if(fast) [enc dispatchThreadgroups:MTLSizeMake(w/32,h/4,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];
++-        else [enc dispatchThreadgroups:MTLSizeMake(100,320,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
+++        else [enc dispatchThreadgroups:MTLSizeMake(100,b.outRows/8,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
++         [enc endEncoding];
++         [cmd commit];
++         [cmd waitUntilCompleted];
++@@ -222,6 +243,52 @@
++                (unsigned)times.median(times.candidate),again,(unsigned)win);
++         useInteger[scaled]=win;
++         return !again;
+++    }
+++    bool probeOrder(bool scaled,void *mem,unsigned size) {
+++        // Compare on RAM, never on the live scanout. Include row-dependent
+++        // values so an ignored buffer offset cannot pass the startup test.
+++        const unsigned w=scaled?1280:1600,h=scaled?2048:2560,pitch=w+16;
+++        if((uint64_t)pitch*h*8>size)return false;
+++        uint64_t *in=(uint64_t *)mem;
+++        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<pitch;++x) {
+++            const uint64_t r=0x2000u+((y*7u+x*13u)&4095u);
+++            const uint64_t g=0x2600u+((y*3u+x/2)&4095u);
+++            const uint64_t b=0x3400u+((x+y/4)&2047u);
+++            in[y*pitch+x]=x<w?(r|(g<<16)|(b<<32)):0;
+++        }
+++        id<MTLBuffer> src=import(mem,size);
+++        if(!src)return false;
+++        const bool fast=useInteger[scaled];
+++        boe_order::Cost cost{};
+++        ordered[scaled]={};
+++        for(unsigned i=0;i<boe_motion::trials;++i)for(unsigned j=0;j<2;++j) @autoreleasepool {
+++            const bool three=(i^j)&1u;
+++            const uint64_t start=nowUs();
+++            if(!run(src,pitch,w,h,output,fast,three))return false;
+++            const uint64_t dt=nowUs()-start;
+++            if(!dt || dt>5000) {
+++                printf("BOE order: budget %u %u\n",w,(unsigned)dt);
+++                return true;
+++            }
+++            (three?cost.times.candidate:cost.times.original)[i]=dt;
+++        }
+++        memset(pixels,0,bytes);
+++        if(!run(src,pitch,w,h,output,fast,true))return false;
+++        const unsigned bad=compare(in,pitch,scaled);
+++        ordered[scaled].start(cost,bad==0);
+++        printf("BOE order: RAM %u %u %u %u %u\n",w,(unsigned)cost.times.median(cost.times.original),
+++            (unsigned)cost.times.median(cost.times.candidate),bad,(unsigned)ordered[scaled].armed);
+++        return !bad;
+++    }
+++    bool directRun(id<MTLBuffer> source,unsigned pitch,unsigned w,unsigned h,id<MTLBuffer> target,bool fast) {
+++        boe_order::Mode& state=ordered[w==1280];
+++        if(!state.armed || !boe_order::canSegment(pitch,w,h) || target==output)
+++            return run(source,pitch,w,h,target,fast);
+++        const uint64_t start=nowUs();
+++        const bool ok=run(source,pitch,w,h,target,fast,true);
+++        const uint64_t elapsed=nowUs()-start;
+++        if(state.note(elapsed,ok))printf("BOE order: retired %u %u %u\n",w,(unsigned)elapsed,(unsigned)ok);
+++        return ok;
++     }
++ };
++ struct Entry {uint32_t key; uint64_t address,bytes; id<MTLBuffer> memory; uint64_t used;};
++@@ -270,7 +337,7 @@
++             // 2 direct to firmware scanout, with no full-size intermediate stores.
++             const bool fast=c.useInteger[a.width==1280];
++             if(!result && route!=2 && !c.run(source,(unsigned)a.stride/8,a.width,a.height,c.output,fast))result=25;
++-            if(!result && route && !c.run(source,(unsigned)a.stride/8,a.width,a.height,direct,fast))result=27;
+++            if(!result && route && !c.directRun(source,(unsigned)a.stride/8,a.width,a.height,direct,fast))result=27;
++         }
++         NGPComplete end={a.sequence,result,route};
++         rc=IOConnectCallStructMethod(conn,NGP_METHOD_COMPLETE_SWAP,&end,sizeof end,nullptr,nullptr);
++@@ -304,6 +371,17 @@
++         } else puts("BOE GPU: tune unsupported");
++         printf("BOE GPU: active %u %u\n",(unsigned)c.useInteger[0],(unsigned)c.useInteger[1]);
++     }
+++    if(orderedProfile()) {
+++        for(int i=0;i<2;++i) @autoreleasepool {
+++            if(!c.probeOrder(i==1,test,size)) {
+++                puts("BOE order: RAM fallback");
+++                c.ordered[0]={};c.ordered[1]={};
+++                c.useInteger[0]=c.useInteger[1]=false;
+++                for(int j=0;j<2;++j)if((rc=c.check(j==1,test,size)))return rc;
+++                break;
+++            }
+++        }
+++    }
++     // Keep the initial allocation alive until all no-copy references have gone at exit.
++     io_service_t service=0;
++     for(unsigned t=0;t<20 && !service;++t) {
++diff --git a/BoeOrder.h b/BoeOrder.h
++new file mode 100644
++--- /dev/null
+++++ b/BoeOrder.h
++@@ -0,0 +1,88 @@
+++// SPDX-License-Identifier: MIT
+++// Source: TB321FU BOE motion worker, same pitches and 4:5 pixel expansion.
+++#pragma once
+++#include <stdint.h>
+++#include <string.h>
+++#include "BoeMotion.h"
+++namespace boe_order {
+++struct Band {
+++    uint64_t input, output;
+++    unsigned rows, outRows;
+++};
+++// Check every boundary before beginning the top band. Native 640-row
+++// quarters can lose page alignment on a nonstandard source pitch.
+++inline bool canSegment(unsigned pitch,unsigned w,unsigned h) {
+++    return ((w==1600 && h==2560)||(w==1280 && h==2048)) &&
+++        pitch>=w && pitch<=8192 && !(uint64_t(h/4)*pitch*8%4096);
+++}
+++inline bool slice(unsigned pitch,unsigned w,unsigned h,bool segmented,unsigned i,Band &b) {
+++    if(!((w==1600 && h==2560)||(w==1280 && h==2048)) || pitch<w || pitch>8192 ||
+++       i>=(segmented?3u:1u) || (segmented && !canSegment(pitch,w,h)))return false;
+++    const unsigned first=i==0?0:(i==1?1:3);
+++    const unsigned count=!segmented?4:(i==1?2:1);
+++    b={uint64_t(first)*(h/4)*pitch*8,uint64_t(first)*640*6400,count*(h/4),count*640};
+++    return true;
+++}
+++// Only the reviewed daily configuration can run the extra RAM probe.
+++// No output or logging of the boot string. No settings files or new services.
+++inline bool profile(const char *p,uint64_t n) {
+++    if(!p || !n || n>4096 || p[n-1])return false;
+++    unsigned seen=0;
+++    for(uint64_t i=0;i+1<n;) {
+++        if(p[i]==' '||p[i]=='\t'){++i;continue;}
+++        uint64_t start=i;
+++        while(i+1<n && p[i]!=' ' && p[i]!='\t') {
+++            if(!p[i])return false;
+++            ++i;
+++        }
+++        const char *word=p+start;
+++        const uint64_t len=i-start;
+++        if(len>=6 && !memcmp(word,"vsync=",6)) {
+++            if(len!=9 || memcmp(word,"vsync=120",9) || (seen&1))return false;
+++            seen|=1;
+++        } else if(len>=13 && !memcmp(word,"fb-half-rate=",13)) {
+++            if(len!=15 || memcmp(word,"fb-half-rate=60",15) || (seen&2))return false;
+++            seen|=2;
+++        } else if((len>=11 && !memcmp(word,"data-reset=",11)) ||
+++                  (len>=12 && !memcmp(word,"dpu-scanout=",12)) ||
+++                  (len>=12 && !memcmp(word,"fb-boe-sync=",12)))return false;
+++    }
+++    return seen==3;
+++}
+++struct Cost {
+++    boe_motion::Times times{};
+++    bool approve(bool exact) const {
+++        if(!exact)return false;
+++        unsigned comparable=0;
+++        for(unsigned i=0;i<boe_motion::trials;++i) {
+++            auto ref=times.original[i],ordered=times.candidate[i];
+++            if(!ref || !ordered || ref>5000 || ordered>5000 || ordered>ref+1500)return false;
+++            if(ordered<=ref+1000)++comparable;
+++        }
+++        const uint64_t base=times.median(times.original), proposed=times.median(times.candidate);
+++        return comparable>=5 && proposed<=3600 && proposed<=base+800 && proposed*2<=base*3;
+++    }
+++};
+++// Test on scratch storage first. If direct output is slow, fall back for
+++// the rest of this process. Never interrupt a three-command set mid-frame.
+++struct Mode {
+++    bool armed=false;
+++    unsigned slow=0;
+++    uint64_t limit=0;
+++    void start(const Cost& c,bool exact) {
+++        armed=c.approve(exact);
+++        slow=0;
+++        const auto ms=c.times.median(c.times.candidate);
+++        limit=!armed?0:(ms<3500?ms+1500:5000);
+++    }
+++    bool note(uint64_t elapsed,bool ok) {
+++        if(!armed)return false;
+++        if(!ok || !elapsed || elapsed>6000 || (elapsed>limit && ++slow>=2)) {
+++            armed=false;
+++            return true;
+++        }
+++        if(elapsed<=limit)slow=0;
+++        return false;
+++    }
+++};
+++} // namespace boe_order
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-boe-sync.patch b/patches/boe-graphics/present/output/motion/rc5/0025-boe-sync.patch
+new file mode 100644
+index 0000000..0f7fb38
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-boe-sync.patch
+@@ -0,0 +1,262 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: TB321FU 0007 (INTF timing offsets), BOE .184 held frame timing.
++
++diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
++--- a/NativeLegacyDisplay.cpp
+++++ b/NativeLegacyDisplay.cpp
++@@ -263,6 +263,196 @@
++ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
++ #endif
++ class NativeLegacyDisplay;
+++// SPDX-License-Identifier: BSD-2-Clause-Patent
+++// TB321FU .184 BOE. Same interface, frame and line register offsets as
+++// patches/gopframebuffer/0007. Passive observation only. No DPU flush, pipe
+++// programming, address changes, SMMU takeover, interrupt or clock votes.
+++extern "C" bool tb321fu_bl_screen_off(void);
+++
+++struct BoeReadStamp {
+++    uint64_t at;
+++    uint32_t frame[2], line[2], rows;
+++};
+++struct BoeReadClock {
+++    BoeReadStamp previous{};
+++    uint64_t period=0, cost=0, edge=0;
+++    uint32_t good=0;
+++    void reset() {previous={};period=edge=good=0;}
+++    // Require both interfaces to advance at the same rate. A skipped or
+++    // stopped counter cannot reuse an earlier deadline. All times use
+++    // mach_absolute_time units. The safe multiplication bounds below also
+++    // cover a host simulation in ns.
+++    bool observe(BoeReadStamp s,uint64_t nominal) {
+++        const BoeReadStamp old=previous;
+++        previous=s;
+++        uint64_t estimate=0;
+++        if(nominal>=1024 && nominal<=(1ull<<32) && old.at && s.at>old.at &&
+++           s.rows==old.rows && s.rows>=2560 && s.rows<=4096 &&
+++           s.at-old.at>=nominal/4 && s.at-old.at<=16*nominal) {
+++            for(unsigned i=0;i!=2;++i) {
+++                const uint32_t frames=s.frame[i]-old.frame[i];
+++                if(frames>40 || s.line[i]>=s.rows || old.line[i]>=s.rows){estimate=0;break;}
+++                const uint64_t travelled=uint64_t(frames)*s.rows+s.line[i];
+++                if(travelled<=old.line[i]){estimate=0;break;}
+++                const uint64_t p=(s.at-old.at)*s.rows/(travelled-old.line[i]);
+++                const uint64_t expected=p<nominal*3/4?nominal/2:nominal;
+++                if(p<expected-expected/20 || p>expected+expected/20 ||
+++                    (i && (p<estimate-estimate/32 || p>estimate+estimate/32))) {
+++                    estimate=0;break;
+++                }
+++                estimate=i?(p+estimate)/2:p;
+++            }
+++        }
+++        if(!estimate) {period=edge=good=0;return false;}
+++        if(!period || estimate<period-period/32 || estimate>period+period/32) {
+++            period=estimate;good=1;
+++        } else {
+++            period=(period*7+estimate+4)/8;
+++            if(good<4)++good;
+++        }
+++        const uint64_t elapsed=period*s.line[0]/s.rows;
+++        if(s.at<elapsed){reset();return false;}
+++        edge=s.at-elapsed;
+++        return good>=2;
+++    }
+++    void completed(uint64_t elapsed,uint64_t nominal) {
+++        // Prefer the measured successful conversion cost. Reject first-use
+++        // imports and GPU timeouts. They cannot predict steady-state writes.
+++        if(elapsed<nominal/40 || elapsed>nominal/3)return;
+++        cost=cost?(cost*7+elapsed+4)/8:elapsed;
+++    }
+++    uint64_t lead() const {
+++        // Centre a mostly top-to-bottom update around scan wrap. The
+++        // completion timestamp also includes the bounded pixel check.
+++        const uint64_t n=cost?cost/2:period/8;
+++        return n<period/20?period/20:n>period/3?period/3:n;
+++    }
+++    uint64_t select(uint64_t now,uint64_t last,uint64_t usual,uint64_t nominal) const {
+++        if(good<2 || !period || !nominal || nominal>(1ull<<32) || !last || now<last ||
+++           now-last>2*nominal || previous.at<now || previous.at-now>nominal/16 ||
+++           !edge || now>UINT64_MAX-4*nominal || usual>now+nominal || period>nominal+nominal/20)
+++            return usual;
+++        // Never queue a catch-up burst or wait an extra whole software
+++        // frame. A slightly late wake is used immediately, once per swap.
+++        const uint64_t tolerance=nominal/16;
+++        const uint64_t floor=last+nominal-tolerance;
+++        uint64_t target=edge+period-lead();
+++        if(target<floor || (target<now && now-target>period/16))target+=period;
+++        if(target<floor || (target<now && now-target>period/16))target+=period;
+++        if(target<floor || target>usual+period)return usual;
+++        // Acquire a new phase gradually. In the fast path there may be
+++        // only one scan per software frame, so a hard reject here could
+++        // keep the producer at the wrong phase indefinitely.
+++        if(target>usual+nominal/4)return usual>now?usual+nominal/4:usual;
+++        if(target<now)return now-target<=period/16?now:usual;
+++        return target;
+++    }
+++};
+++
+++struct BoeReadSync {
+++    IOMemoryMap *mapped=nullptr;
+++    const volatile uint32_t *port[2]={};
+++    BoeReadClock clock{};
+++    uint32_t rows=0, faults=0;
+++    bool attempted=false, ready=false, high=false;
+++    uint32_t quick=0, cool=0, fastFrames=0;
+++    uint32_t aligned=0, late=0, samples=0, bypass=0, reported=0;
+++    // Run after a completed first copy on the existing held thread,
+++    // outside every work-loop gate and the producer lock.
+++    void prepare(IOMemoryMap *fb) {
+++        if(attempted || !fb || tb321fu_bl_screen_off())return;
+++        attempted=true;
+++        uint32_t mode=0,enable=1;
+++        PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+++        PE_parse_boot_argn("fb-boe-sync",&enable,sizeof(enable));
+++        PE_Video v={};
+++        const unsigned hz=native_legacy_refresh_hz();
+++        if(mode || enable!=1 || (hz!=60 && hz!=120) || PE_current_console(&v) ||
+++           v.v_width!=1600 || v.v_height!=2560 || v.v_rowBytes!=6400 || !v.v_baseAddr ||
+++           v.v_baseAddr!=fb->getPhysicalAddress() || fb->getLength()!=6400ull*2560u)return;
+++        // The four known interface pages only. Do not read timing from
+++        // disabled interfaces. This mapping is never exposed to user space.
+++        IODeviceMemory *mem=IODeviceMemory::withRange(0xae01000u+0x34000u,0x4000u);
+++        if(!mem)return;
+++        mapped=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapInhibitCache);
+++        mem->release();
+++        if(!mapped || !mapped->getVirtualAddress() || mapped->getLength()!=0x4000u)return;
+++        const auto *base=reinterpret_cast<const volatile uint32_t *>(mapped->getVirtualAddress());
+++        unsigned live=0;
+++        for(unsigned i=0;i!=4;++i) {
+++            const auto *p=base+i*(0x1000u/4u);
+++            if(!(p[0]&1u))continue;
+++            if(live==2)return;
+++            const uint32_t wide=p[8/4]>>16;
+++            const uint32_t height=wide?p[0xc/4]/wide:0;
+++            if(height<2560 || height>4096 || (live && rows!=height))return;
+++            port[live++]=p;rows=height;
+++        }
+++        ready=live==2;
+++        high=ready && hz==120;
+++    }
+++    bool sample(BoeReadStamp &stamp) const {
+++        stamp.rows=rows;
+++        for(unsigned i=0;i!=2;++i) {
+++            const auto *p=port[i];
+++            if(!(p[0]&1u))return false;
+++            const uint32_t f=p[0xac/4], line=p[0xb0/4];
+++            if(!i)stamp.at=mach_absolute_time();
+++            if(p[0xac/4]!=f || line>=rows)return false;
+++            stamp.frame[i]=f;stamp.line[i]=line;
+++        }
+++        const uint32_t diff=stamp.line[1]>stamp.line[0]?stamp.line[1]-stamp.line[0]:stamp.line[0]-stamp.line[1];
+++        return diff<=rows/32 || rows-diff<=rows/32;
+++    }
+++    uint64_t plan(uint64_t now,uint64_t last,uint64_t phase,uint64_t nominal,uint64_t &interval) {
+++        interval=nominal;
+++        uint64_t usual=native_boe_phase_slot(now,last,phase,nominal);
+++        if(!ready || tb321fu_bl_screen_off()){clock.reset();quick=0;return usual;}
+++        BoeReadStamp stamp{};
+++        if(!sample(stamp) || stamp.at<now || stamp.at-now>nominal/16) {
+++            clock.reset();quick=0;++bypass;
+++            if(++faults>=8)ready=false;
+++            return usual;
+++        }
+++        faults=0;
+++        ++samples;
+++        if(!clock.observe(stamp,nominal)) {++bypass;return usual;}
+++        // The legacy 60 Hz cap remains the CPU/startup budget. A daily
+++        // 120 Hz mode may use every hardware tick only on proven fast GPU
+++        // copies with both interfaces actively advancing at that rate.
+++        if(high && quick>=4 && !cool && clock.period>=nominal*47/100 &&
+++           clock.period<=nominal*53/100 && last && now>=last && now-last<=2*nominal) {
+++            interval=clock.period;
+++            usual=native_boe_phase_slot(now,last,phase,interval);
+++            ++fastFrames;
+++        }
+++        const uint64_t slot=clock.select(now,last,usual,interval);
+++        if(slot!=usual)++aligned;
+++        else ++bypass;
+++        return slot;
+++    }
+++    void complete(uint64_t start,uint64_t end,uint64_t slot,uint64_t interval,bool gpu) {
+++        if(gpu && end>start && end-start<interval*3/8) {
+++            clock.completed(end-start,interval);
+++            if(quick<4)++quick;
+++            if(cool)--cool;
+++        } else {
+++            quick=0;
+++            cool=gpu?8:16;
+++        }
+++        if(start>slot && start-slot>interval/32)++late;
+++        if(samples && samples!=reported && (samples==8 || !(samples&1023u))) {
+++            reported=samples;
+++            uint64_t ns=0;absolutetime_to_nanoseconds(clock.period,&ns);
+++            printf("BOE sync: %u %u %u %u %u %u\n",samples,aligned,late,bypass,(uint32_t)(ns/1000u),fastFrames);
+++        }
+++    }
+++    void stop() {
+++        ready=false;
+++        if(mapped){mapped->release();mapped=nullptr;}
+++    }
+++};
+++
++ static NativeLegacyDisplay *gDirectDisplay=nullptr;
++ extern "C" void native_legacy_direct_snapshot(void);
++ extern "C" bool native_legacy_direct_quiet(void);
++@@ -1115,21 +1305,36 @@
++         thread_terminate(current_thread());
++     }
++     void heldLoop() {
++-        uint64_t phase=0;
+++        BoeReadSync sync{};
+++        uint64_t phase=0,scheduled=0,handed=0,budget=heldInterval;
+++        const OriginalLegacySwapRequest *planned=nullptr;
++         IOLockLock(heldLock);
++         while(!heldEnding) {
++-            if(!heldNext.request){IOLockSleep(heldLock,&heldNext,THREAD_UNINT);continue;}
+++            if(!heldNext.request){planned=nullptr;IOLockSleep(heldLock,&heldNext,THREAD_UNINT);continue;}
++             const uint64_t now=mach_absolute_time();
++             const bool ready=heldNext.boeFence && native_legacy_half_rate==60;
++-            const uint64_t slot=native_boe_phase_slot(now,heldLast,ready?phase:0,heldInterval);
+++            // Plan just once per retained surface, even after early wakeups.
+++            // A cancellation or replacement cannot inherit a stale wait.
+++            if(planned!=heldNext.request || handed!=heldNext.handed) {
+++                planned=heldNext.request;handed=heldNext.handed;
+++                budget=heldInterval;
+++                scheduled=ready?sync.plan(now,heldLast,phase,heldInterval,budget):
+++                    native_boe_phase_slot(now,heldLast,0,heldInterval);
+++            }
+++            const uint64_t slot=scheduled;
++             if(slot>now){IOLockSleepDeadline(heldLock,&heldNext,slot,THREAD_UNINT);continue;}
++-            const HeldFrame frame=heldNext;heldNext=HeldFrame();
++-            const bool slotted=frame.backed || (heldLast && frame.handed-heldLast<heldInterval);
++-            const uint64_t relative=native_legacy_half_slot(now,heldLast,heldInterval);
+++            const HeldFrame frame=heldNext;heldNext=HeldFrame();planned=nullptr;
+++            const bool slotted=frame.backed || (heldLast && frame.handed-heldLast<budget);
+++            const uint64_t relative=native_legacy_half_slot(now,heldLast,budget);
++             heldLast=now;
++             IOLockUnlock(heldLock);
++             const bool presented=copyHeld(frame,slotted,now);
++             phase=presented && ready ? slot : 0;
+++            if(ready) {
+++                const uint64_t done=mach_absolute_time();
+++                sync.complete(now,done,slot,heldInterval,presented);
+++                if(primary && !sync.attempted)sync.prepare(bootMapping);
+++            }
++             if(presented) {
++                 const uint64_t end=mach_absolute_time();
++                 uint64_t lead=0,waited=0;
++@@ -1138,11 +1343,14 @@
++                 __atomic_fetch_add(&native_legacy_boe_phase[1],lead!=0,__ATOMIC_RELAXED);
++                 __atomic_fetch_add(&native_legacy_boe_phase[2],lead/1000,__ATOMIC_RELAXED);
++                 __atomic_fetch_add(&native_legacy_boe_phase[3],waited/1000,__ATOMIC_RELAXED);
++-                __atomic_fetch_add(&native_legacy_boe_phase[4],end-frame.handed>heldInterval,__ATOMIC_RELAXED);
+++                __atomic_fetch_add(&native_legacy_boe_phase[4],end-frame.handed>budget,__ATOMIC_RELAXED);
++                 __atomic_fetch_add(&native_legacy_boe_phase[0],1,__ATOMIC_RELEASE);
++             }
++             IOLockLock(heldLock);
++         }
+++        IOLockUnlock(heldLock);
+++        sync.stop();
+++        IOLockLock(heldLock);
++         heldEnded=true;
++         IOLockWakeup(heldLock,&heldEnded,false);
++         IOLockUnlock(heldLock);
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-rc4-ahead.patch b/patches/boe-graphics/present/output/motion/rc5/0025-rc4-ahead.patch
+new file mode 100644
+index 0000000..e69be4f
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-rc4-ahead.patch
+@@ -0,0 +1,65 @@
++SPDX-License-Identifier: MIT
++Source: local BOE display scheduling, TB321FU .184.
++
++diff --git a/boe-present.mm b/boe-present.mm
++--- a/boe-present.mm
+++++ b/boe-present.mm
++@@ -90,6 +90,7 @@
++     return !sysctlbyname("kern.bootargs",args,&size,nullptr,0) && boe_order::profile(args,size);
++ }
++ struct Convert {
+++    using Command=id<MTLCommandBuffer>;
++     id<MTLDevice> device;
++     id<MTLCommandQueue> queue;
++     id<MTLComputePipelineState> pipe;
++@@ -141,21 +142,27 @@
++         if(fast && !integerPipe)return false;
++         if(!source || !((w==1280 && h==2048)||(w==1600 && h==2560)) ||
++            pitch<w || pitch>8192 || (uint64_t)pitch*h*8>source.length)return false;
++-        // Order at command completion, not a workgroup barrier. The bridge
++-        // does not implement memoryBarrierWithScope. Row counts respect both
++-        // grid dimensions and the lookup and integer 4:5 expansion periods.
+++        // Encode at most one band ahead. Encoding only records commands.
+++        // The next submission still waits for successful completion of
+++        // its predecessor. Even a failed encode drains the pending GPU job.
+++        Command pending{};
++         for(unsigned i=0;i<(split?3u:1u);++i) {
++             boe_order::Band b{};
++-            if(!boe_order::slice(pitch,w,h,split,i,b) ||
++-               !dispatch(source,pitch,w,b,target,fast))return false;
++-        }
++-        return true;
++-    }
++-    bool dispatch(id<MTLBuffer> source,unsigned pitch,unsigned w,boe_order::Band b,id<MTLBuffer> target,bool fast) {
+++            Command next{};
+++            if(boe_order::slice(pitch,w,h,split,i,b))
+++                next=encode(source,pitch,w,b,target,fast);
+++            if(pending && !finish(pending))return false;
+++            if(!next)return false;
+++            submit(next);
+++            pending=next;
+++        }
+++        return finish(pending);
+++    }
+++    Command encode(id<MTLBuffer> source,unsigned pitch,unsigned w,boe_order::Band b,id<MTLBuffer> target,bool fast) {
++         const unsigned h=b.rows;
++         id<MTLCommandBuffer> cmd=[queue commandBuffer];
++         id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
++-        if(!enc)return false;
+++        if(!enc)return nil;
++         const uint32_t shape[4]={pitch,w,h,0};
++         [enc setComputePipelineState:(fast ? integerPipe : pipe)];
++         [enc setBuffer:source offset:b.input atIndex:0];
++@@ -165,7 +172,12 @@
++         if(fast) [enc dispatchThreadgroups:MTLSizeMake(w/32,h/4,1) threadsPerThreadgroup:MTLSizeMake(32,4,1)];
++         else [enc dispatchThreadgroups:MTLSizeMake(100,b.outRows/8,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
++         [enc endEncoding];
+++        return cmd;
+++    }
+++    static void submit(Command cmd) {
++         [cmd commit];
+++    }
+++    static bool finish(Command cmd) {
++         [cmd waitUntilCompleted];
++         return cmd.status==MTLCommandBufferStatusCompleted && !cmd.error;
++     }
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-rc4-cadence.patch b/patches/boe-graphics/present/output/motion/rc5/0025-rc4-cadence.patch
+new file mode 100644
+index 0000000..8a4a413
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-rc4-cadence.patch
+@@ -0,0 +1,148 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: local BOE display scheduling, TB321FU .184.
++
++diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
++--- a/NativeLegacyDisplay.cpp
+++++ b/NativeLegacyDisplay.cpp
++@@ -275,20 +275,23 @@
++ };
++ struct BoeReadClock {
++     BoeReadStamp previous{};
++-    uint64_t period=0, cost=0, edge=0;
+++    uint64_t period=0, cost=0, edge=0, aim=0;
++     uint32_t good=0;
++-    void reset() {previous={};period=edge=good=0;}
+++    void reset() {previous={};period=edge=aim=cost=good=0;}
++     // Require both interfaces to advance at the same rate. A skipped or
++     // stopped counter cannot reuse an earlier deadline. All times use
++     // mach_absolute_time units. The safe multiplication bounds below also
++     // cover a host simulation in ns.
++     bool observe(BoeReadStamp s,uint64_t nominal) {
++         const BoeReadStamp old=previous;
+++        // Ignore an immediate replacement, but never use the old
+++        // deadline for it. A later observation must prove movement.
+++        if(old.at && s.at>old.at && s.at-old.at<nominal/12)return false;
++         previous=s;
++         uint64_t estimate=0;
++         if(nominal>=1024 && nominal<=(1ull<<32) && old.at && s.at>old.at &&
++            s.rows==old.rows && s.rows>=2560 && s.rows<=4096 &&
++-           s.at-old.at>=nominal/4 && s.at-old.at<=16*nominal) {
+++           s.at-old.at<=16*nominal) {
++             for(unsigned i=0;i!=2;++i) {
++                 const uint32_t frames=s.frame[i]-old.frame[i];
++                 if(frames>40 || s.line[i]>=s.rows || old.line[i]>=s.rows){estimate=0;break;}
++@@ -327,25 +330,27 @@
++         const uint64_t n=cost?cost/2:period/8;
++         return n<period/20?period/20:n>period/3?period/3:n;
++     }
++-    uint64_t select(uint64_t now,uint64_t last,uint64_t usual,uint64_t nominal) const {
+++    uint64_t select(uint64_t now,uint64_t last,uint64_t usual,uint64_t nominal) {
+++        aim=0;
++         if(good<2 || !period || !nominal || nominal>(1ull<<32) || !last || now<last ||
++            now-last>2*nominal || previous.at<now || previous.at-now>nominal/16 ||
++            !edge || now>UINT64_MAX-4*nominal || usual>now+nominal || period>nominal+nominal/20)
++             return usual;
++         // Never queue a catch-up burst or wait an extra whole software
++         // frame. A slightly late wake is used immediately, once per swap.
++-        const uint64_t tolerance=nominal/16;
++-        const uint64_t floor=last+nominal-tolerance;
++-        uint64_t target=edge+period-lead();
++-        if(target<floor || (target<now && now-target>period/16))target+=period;
++-        if(target<floor || (target<now && now-target>period/16))target+=period;
++-        if(target<floor || target>usual+period)return usual;
++-        // Acquire a new phase gradually. In the fast path there may be
++-        // only one scan per software frame, so a hard reject here could
++-        // keep the producer at the wrong phase indefinitely.
+++        const uint64_t floor=last+nominal-nominal/16;
+++        const uint64_t first=now>floor?now:floor;
+++        const uint64_t tolerance=period/8, advance=lead();
+++        uint64_t target=edge+period-advance;
+++        // A small oversleep can put the legal start a few rows after
+++        // the ideal target. Use the legal start rather than losing a
+++        // scan. Keep the same lower bound and bounded phase correction.
+++        if(target+tolerance<first)target+=period;
+++        if(target+tolerance<first)target+=period;
+++        if(target+tolerance<first || target>usual+period)return usual;
++         if(target>usual+nominal/4)return usual>now?usual+nominal/4:usual;
++-        if(target<now)return now-target<=period/16?now:usual;
++-        return target;
+++        aim=target+advance;
+++        return first>target?first:target;
++     }
++ };
++ 
++@@ -356,10 +361,12 @@
++     uint32_t rows=0, faults=0;
++     bool attempted=false, ready=false, high=false;
++     uint32_t quick=0, cool=0, fastFrames=0;
++-    uint32_t aligned=0, late=0, samples=0, bypass=0, reported=0;
+++    uint32_t aligned=0, late=0, samples=0, reported=0;
++     // Run after a completed first copy on the existing held thread,
++     // outside every work-loop gate and the producer lock.
++-    void prepare(IOMemoryMap *fb) {
+++    // Called only during initial setup. Keep it out of the hot
+++    // loop and within the tight legacy executable section budget.
+++    __attribute__((minsize,noinline)) void prepare(IOMemoryMap *fb) {
++         if(attempted || !fb || tb321fu_bl_screen_off())return;
++         attempted=true;
++         uint32_t mode=0,enable=1;
++@@ -408,15 +415,19 @@
++         interval=nominal;
++         uint64_t usual=native_boe_phase_slot(now,last,phase,nominal);
++         if(!ready || tb321fu_bl_screen_off()){clock.reset();quick=0;return usual;}
+++        ++samples;
++         BoeReadStamp stamp{};
++         if(!sample(stamp) || stamp.at<now || stamp.at-now>nominal/16) {
++-            clock.reset();quick=0;++bypass;
+++            clock.reset();quick=0;
++             if(++faults>=8)ready=false;
++             return usual;
++         }
++         faults=0;
++-        ++samples;
++-        if(!clock.observe(stamp,nominal)) {++bypass;return usual;}
+++        clock.aim=0;
+++        if(!clock.observe(stamp,nominal)){
+++            if(!clock.good)quick=0;
+++            return usual;
+++        }
++         // The legacy 60 Hz cap remains the CPU/startup budget. A daily
++         // 120 Hz mode may use every hardware tick only on proven fast GPU
++         // copies with both interfaces actively advancing at that rate.
++@@ -426,25 +437,29 @@
++             usual=native_boe_phase_slot(now,last,phase,interval);
++             ++fastFrames;
++         }
++-        const uint64_t slot=clock.select(now,last,usual,interval);
++-        if(slot!=usual)++aligned;
++-        else ++bypass;
++-        return slot;
+++        return clock.select(now,last,usual,interval);
++     }
++     void complete(uint64_t start,uint64_t end,uint64_t slot,uint64_t interval,bool gpu) {
+++        const uint64_t slip=start>slot?start-slot:0;
++         if(gpu && end>start && end-start<interval*3/8) {
++-            clock.completed(end-start,interval);
+++            // Midpoint of the completed operation is a proxy, never a
+++            // hardware tear count. Exclude nudges and fallback copies.
+++            const uint64_t elapsed=end-start, mid=start+elapsed/2;
+++            if(clock.aim && (mid<clock.aim?clock.aim-mid:mid-clock.aim)<=clock.period/8)++aligned;
+++            // The clock uses half the filtered cost as its lead. Fold
+++            // in one bounded wake-up delay. Ignore long stalls entirely.
+++            clock.completed(elapsed+(slip<interval/32?2*slip:0),interval);
++             if(quick<4)++quick;
++             if(cool)--cool;
++         } else {
++             quick=0;
++             cool=gpu?8:16;
++         }
++-        if(start>slot && start-slot>interval/32)++late;
+++        if(slip>interval/32)++late;
++         if(samples && samples!=reported && (samples==8 || !(samples&1023u))) {
++             reported=samples;
++             uint64_t ns=0;absolutetime_to_nanoseconds(clock.period,&ns);
++-            printf("BOE sync: %u %u %u %u %u %u\n",samples,aligned,late,bypass,(uint32_t)(ns/1000u),fastFrames);
+++            printf("BOE sync: %u %u %u %u %u %u\n",samples,aligned,late,samples-aligned,(uint32_t)(ns/1000u),fastFrames);
++         }
++     }
++     void stop() {
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-rc5-flip.patch b/patches/boe-graphics/present/output/motion/rc5/0025-rc5-flip.patch
+new file mode 100644
+index 0000000..216dff8
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-rc5-flip.patch
+@@ -0,0 +1,290 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: BOE RC4 held display and desktop presenter. Supply the pinned RC5 worker identity separately.
++
++--- a/NativeGOPPresenter.cpp
+++++ b/NativeGOPPresenter.cpp
++@@ -59,6 +59,7 @@
++     bool triedShadow=false;
++     bool targetGranted=false,targetReady=false,blocked=false,proved=false;
++     uint8_t lateRoute=0,lateCount=0; // 0..2, limit checked before increment
+++    bool secondGranted=false;
++     unsigned sinceShadow=0;
++     uint32_t shadowEpoch=0;
++     uint64_t shadowTransfers=0, shadowAddress=0, shadowPhysical=0;
++@@ -71,6 +72,7 @@
++     Kept kept[kKept]={};
++     uint32_t keptId=0;
++     bool online=false,gpuMode=false,gpuClient=false;
+++    bool pairReady=false;
++     uint64_t keptUse=0;
++     void dropKept();
++     IOReturn waitSwap(task_t,uint64_t timeoutMs,NGPSwap *);
++@@ -130,6 +132,7 @@
++ }
++ static IOMemoryDescriptor *boeTarget;
++ static uint64_t boeAddress;
+++#include "BoeScan.inc"
++ static uint64_t staged,deltas,proofs,direct,bad,checked,changed,directWait,directCheck;
++ static uint64_t blockBytes,blockCheck,blockWrite;
++ static uint64_t boeNative,boeScaled,boeWait,boeWrite,boeRejected;
++@@ -172,12 +175,13 @@
++ }
++ extern "C" void boe_present_start(IOService *provider,IOService *nub,uint64_t expected) {
++     if(!provider || boeService)return;
++-    // The immutable boot mapping is the only destination. Do not construct a range from a client address.
+++    // Boot A is required even if the fixed splash B is admitted. Do not construct a range from a client address.
++     auto *fb=nub?nub->getDeviceMemoryWithIndex(0):nullptr;
++     IOByteCount extent=0;
++     if(expected && !(expected&16383u) && fb && fb->getLength()==boeSize &&
++        fb->getPhysicalSegment(0,&extent,kIOMemoryMapperNone)==expected && extent==boeSize) {
++         fb->retain();boeTarget=fb;boeAddress=expected;
+++        boePages.init();
++     }
++     boeLine(1,boeTarget?1u:0u);
++     NativeGOPPresenter *p=new NativeGOPPresenter;
++@@ -219,7 +223,7 @@
++     }
++     if(disabled) {
++         ++joins;++boeRejoin;
++-        targetGranted=targetReady=proved=false;
+++        secondGranted=pairReady=targetGranted=targetReady=proved=false;
++         sinceShadow=0;shadowEpoch=0;shadowPhysical=shadowTransfers=shadowAddress=0;
++         transient=0;finished=false;outcome=0;disabled=false;
++     }
++@@ -250,7 +254,18 @@
++     if(!eligible)proved=false;
++     const bool pilot=staged>=2 && boeShadow && physical && physical==shadowPhysical &&
++         boeCompare(sinceShadow,before,shadowEpoch,scan->getVirtualAddress(),shadowAddress,native_gop_transfers,shadowTransfers);
++-    const unsigned route=!eligible?0u:proved?2u:pilot?1u:0u;
+++    unsigned route=!eligible?0u:proved?2u:pilot?1u:0u;
+++    if(boePages.enabled()) {
+++        auto& pair=boePages.pair;
+++        if(route==2 && pairReady) {
+++            const unsigned back=pair.prepare(boePages.io);
+++            if(back)route=back;
+++        }
+++        if(route<3 && (!pair.atHome() || pair.active())) {
+++            IOLockUnlock(gate);return false;
+++        }
+++    }
+++    const bool stagedResult=route<2 || route==boe_flip::ProbeB;
++     // First-use imports of the next swap buffer can be cold too.
++     clock_interval_to_deadline(route?250:(sinceShadow<2 && !proved?200:80),kMillisecondScale,&deadline);
++     m->retain();finished=false;outcome=91;
++@@ -265,8 +280,10 @@
++     uint64_t start=mach_absolute_time();
++     if(!status && mapping) {
++         const void *raw=reinterpret_cast<const void *>(mapping->getVirtualAddress());
++-        if(route!=2)flush_dcache64((addr64_t)raw,(unsigned)boeSize,false);
++-        const auto *panel=reinterpret_cast<const volatile uint32_t *>(scan->getVirtualAddress());
+++        if(stagedResult)flush_dcache64((addr64_t)raw,(unsigned)boeSize,false);
+++        const bool toB=route==boe_flip::ProbeB || route==boe_flip::WriteB;
+++        const auto *panel=reinterpret_cast<const volatile uint32_t *>(toB?
+++            boePages.view->getVirtualAddress():scan->getVirtualAddress());
++         unsigned wrong=0,transition=0;
++         __asm__ volatile("dsb sy" ::: "memory");
++         // Match samples from the actual completed IOSurface before displaying the staging buffer.
++@@ -283,7 +300,7 @@
++                 flush_dcache64((addr64_t)in,8,false);
++                 unsigned at=y*1600+x;
++                 auto expected=native_legacy_half_pixel(*in,table);
++-                if(route!=2 && expected!=dst[at])status=94;
+++                if(stagedResult && expected!=dst[at])status=94;
++                 if(route){++checked;if(expected!=panel[at])++wrong;}
++             }
++         }
++@@ -301,11 +318,24 @@
++             }
++             if(transition || wrong || staged<=10 || !(staged%32))boeLine(2,transition,wrong);
++         }
+++        // Check both split halves on every row of first B against independent RAM.
+++        // Full geometry coverage by row, sampled columns; not a pixel-perfect proof.
+++        if(!status && route==boe_flip::ProbeB) {
+++            const auto *fresh=static_cast<const uint32_t *>(raw);
+++            for(unsigned y=0;y<2560;++y) {
+++                const unsigned x=y*223u%800u,at=y*1600+x;
+++                checked+=2;
+++                if(fresh[at]!=panel[at] || fresh[at+800]!=panel[at+800])++wrong;
+++            }
+++        }
++         if(wrong) {
++             blocked=true;sinceShadow=0;++bad;
++-            if(route==2)status=97; // No valid RAM result on a direct-only swap.
++-        }
++-        if(!status && route==1 && transition && !wrong) {
+++            if(route>=2)status=97; // No valid RAM result on a direct-only swap.
+++        }
+++        if(!status && route>=3) {
+++            // No copy into the visible page. Do not count a latch in the GPU client.
+++            sinceShadow=0;
+++        } else if(!status && route==1 && transition && !wrong) {
++             proved=true;sinceShadow=0;++proofs;changed+=transition;
++             // The worker has finished and the gate serializes shadow ownership.
++             // Direct swaps do not use this allocation. Free it outside the gate.
++@@ -358,7 +388,7 @@
++                     ++boeUnpublished; // old wait fails, existing release/rejoin policy handles it
++                 } else {
++                     quarantined=true;++boeStale;
++-                    if(status==91 && online && !disabled && frame.map && owner && lateCount<2) {
+++                    if(route<=2 && status==91 && online && !disabled && frame.map && owner && lateCount<2) {
++                         ++boeExpired;
++                         lateSequence=frame.sequence;lateRoute=route;lateSince=mach_absolute_time();
++                     }
++@@ -381,7 +411,23 @@
++ extern "C" bool boe_present_frame(IOMemoryDescriptor *m,uint64_t pitch,uint32_t w,uint32_t h,
++                                 IOMemoryMap *scan,uint64_t row,const uint8_t *table) {
++     auto *p=__atomic_load_n(&boeService,__ATOMIC_ACQUIRE);
++-    return p && p->convert(m,pitch,w,h,scan,row,table);
+++    auto &b=boePages;
+++    if(!p || !b.enabled())return p && p->convert(m,pitch,w,h,scan,row,table);
+++    if(!b.acquire())return false;
+++    // The previous commit overlaps rendering of this retained surface. Drain it
+++    // BEFORE choosing the next destination and outside the presenter gate.
+++    bool ok=false;
+++    if(!b.ending() && (!b.pair.active() || b.io.on()) && b.drain(true)==boe_flip::Ready && !b.ending()) {
+++        ok=p->convert(m,pitch,w,h,scan,row,table);
+++        auto &pair=b.pair;
+++        if(pair.drawing) {
+++            const unsigned route=pair.drawing;
+++            // A completed return to A is also valid during a concurrent reset.
+++            ok=pair.publish(b.io,route,ok && (route==boe_flip::WriteA || !b.ending()));
+++            if(!ok || pair.submitted<=4 || !(pair.submitted%64))b.tell();
+++        }
+++    }
+++    b.release();return ok;
++ }
++ extern "C" uint64_t native_legacy_boe_phase[5];
++ extern "C" void boe_present_report(void) {
++@@ -404,8 +450,9 @@
++     native_gop_wait_stats[0]=native_gop_wait_stats[0]+1;native_gop_wait_stats[2]=timeoutMs;
++     IOLockLock(gate);
++     if(!online || !output || disabled) {IOLockUnlock(gate);return kIOReturnNotReady;}
++-    // The pinned worker uses 401 ms only after successful no-copy import.
++-    targetReady=targetGranted && timeoutMs==401;
+++    // Only the matching worker requests 402 after importing both fixed mappings.
+++    pairReady=secondGranted && targetGranted && timeoutMs==402;
+++    targetReady=pairReady || (targetGranted && timeoutMs==401);
++     gpuClient=true;
++     while(online && !disabled && (!swap.offered || swap.delivered)) {
++         const wait_result_t woke=IOLockSleepDeadline(gate,&swap,deadline,THREAD_ABORTSAFE);
++@@ -513,7 +560,7 @@
++     if(swap.offered && swap.delivered && !finished)quarantined=true;
++     lateSequence=0;lateSince=0;lateRoute=0;
++     disabled=true;gpuClient=false;retryClosed=false;
++-    proved=targetGranted=targetReady=false;sinceShadow=0;
+++    secondGranted=pairReady=proved=targetGranted=targetReady=false;sinceShadow=0;
++     IOMemoryMap *old=mapping;mapping=nullptr;
++     IOMemoryDescriptor *buf=output;output=nullptr;
++     IOLockWakeup(gate,&finished,false);IOLockWakeup(gate,&swap,false);
++@@ -629,14 +676,18 @@
++     return IOUserClient::externalMethod(selector,a,const_cast<IOExternalMethodDispatch *>(methods+selector),this,nullptr);
++ }
++ IOReturn NativeGOPClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) {
++-    if(type!=NGP_MEMORY_SCANOUT_RW || !options || !memory || !opened || !controller ||
+++    if((type!=NGP_MEMORY_SCANOUT_RW && type!=2) || !options || !memory || !opened || !controller ||
++        !boeAllowed(task) || !boeTarget)return kIOReturnUnsupported;
++     IOLockLock(controller->gate);
++     const bool allowed=controller->owner==this && controller->online && !controller->disabled &&
++-        controller->output && !controller->targetGranted;
+++        controller->output && (type==2 ?
+++            boePages.enabled() && !boePages.ending() && boePages.second &&
+++            controller->targetGranted && !controller->secondGranted : !controller->targetGranted);
++     if(allowed) {
++-        *memory=boeTarget;boeTarget->retain();*options|=kIOMapInhibitCache;
++-        controller->targetGranted=true;
+++        *memory=type==2?boePages.second:boeTarget;
+++        (*memory)->retain();*options|=kIOMapInhibitCache;
+++        if(type==2)controller->secondGranted=true;
+++        else controller->targetGranted=true;
++     }
++     IOLockUnlock(controller->gate);
++     return allowed?kIOReturnSuccess:kIOReturnNotReady;
++--- a/NativeLegacyDisplay.cpp
+++++ b/NativeLegacyDisplay.cpp
++@@ -6,6 +6,9 @@
++ // backend leaves stop; this class is not yet a published system display.
++ #include "OriginalLegacyFramebufferABI.h"
++ #include "NativeGOPWire.h"
+++extern "C" bool boe_flip_live(void);
+++extern "C" bool boe_flip_quiet(void);
+++extern "C" int boe_flip_home(bool);
++ extern "C" bool boe_present_frame(IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,IOMemoryMap *,uint64_t,const uint8_t *);
++ #include "NativeHalfCodes.h"
++ #include <IOKit/IOLib.h>
++@@ -893,6 +896,14 @@
++     }
++     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
++     void fenceTick() {transferred=false;kickSwapQueue();}
+++    bool boeBootWriter(const OriginalLegacySwapRequest *request) {
+++        if(!primary)return true;
+++        const int rc=boe_flip_home(false);
+++        if(rc==1)return true;
+++        if(!rc && fenceTimer){transferred=true;fenceTimer->setTimeoutUS(500);}
+++        else native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+++        return false;
+++    }
++     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
++     void latchTick() {
++         if(!latchRequest)return;
++@@ -996,6 +1007,7 @@
++     }
++     void free() override {
++         endHeld();
+++        if(primary)(void)boe_flip_quiet();
++         if(heldLock){IOLockFree(heldLock);heldLock=nullptr;}
++         stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);
++         if(halfHashes)IOFreeData(halfHashes,uint64_t(halfRows)*8);
++@@ -1005,6 +1017,7 @@
++     }
++     void stop(IOService *provider) override {
++         endHeld();heldRequest=nullptr;copyOwed=false;
+++        if(primary)(void)boe_flip_quiet();
++         stopVsync();
++         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
++         directToBoot();latchRequest=nullptr;pendingSlot=-1;
++@@ -1327,13 +1340,16 @@
++         while(!heldEnding) {
++             if(!heldNext.request){planned=nullptr;IOLockSleep(heldLock,&heldNext,THREAD_UNINT);continue;}
++             const uint64_t now=mach_absolute_time();
++-            const bool ready=heldNext.boeFence && native_legacy_half_rate==60;
+++            const bool flipping=primary && boe_flip_live();
+++            const bool ready=!flipping && heldNext.boeFence && native_legacy_half_rate==60;
++             // Plan just once per retained surface, even after early wakeups.
++             // A cancellation or replacement cannot inherit a stale wait.
++             if(planned!=heldNext.request || handed!=heldNext.handed) {
++                 planned=heldNext.request;handed=heldNext.handed;
++                 budget=heldInterval;
++-                scheduled=ready?sync.plan(now,heldLast,phase,heldInterval,budget):
+++                // Once flips are active physical receipts pace the worker.
+++                // Do not also wait for the old in-place copy midpoint.
+++                scheduled=flipping?now:ready?sync.plan(now,heldLast,phase,heldInterval,budget):
++                     native_boe_phase_slot(now,heldLast,0,heldInterval);
++             }
++             const uint64_t slot=scheduled;
++@@ -1386,7 +1402,9 @@
++             halfValid=false;lastTiled=false;shadowValid=false;
++             native_legacy_copy_timing_observed(mach_absolute_time()-start,frame.length);
++         } else {
++-            result=copyHalf(frame.memory,frame.allocation,frame.sourceStride,frame.rowBytes,frame.width,frame.height,
+++            if(boe_flip_home(true)!=1) {
+++                halfValid=false;shadowValid=false;lastTiled=false;result=kIOReturnNotReady;
+++            } else result=copyHalf(frame.memory,frame.allocation,frame.sourceStride,frame.rowBytes,frame.width,frame.height,
++                             frame.length,frame.expand);
++         }
++         uint64_t end=mach_absolute_time();
++@@ -1486,6 +1504,7 @@
++                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
++             }
++             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+++            if(!boeBootWriter(request))return;
++             directToBoot();
++             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
++@@ -1575,6 +1594,7 @@
++             }
++             native_legacy_direct[7]=native_legacy_direct[7]+1;
++         }
+++        if(!(half && heldLock) && !boeBootWriter(request))return;
++         directToBoot();
++         stat(7);note(7,-1,request);
++         if(!expand && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+diff --git a/patches/boe-graphics/present/output/motion/rc5/0025-rc5-worker.patch b/patches/boe-graphics/present/output/motion/rc5/0025-rc5-worker.patch
+new file mode 100644
+index 0000000..2c8042a
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/0025-rc5-worker.patch
+@@ -0,0 +1,54 @@
++SPDX-License-Identifier: MIT
++Source: BOE RC4 GPU worker.
++
++diff --git a/boe-present.mm b/boe-present.mm
++--- a/boe-present.mm
+++++ b/boe-present.mm
++@@ -16,4 +16,5 @@
++ #include "BoeMotion.h"
++ #include "BoeOrder.h"
+++#include "BoeFlipRoute.h"
++ 
++ static const char shader[] = R"MSL(
++@@ -325,4 +326,16 @@
++     }
++     printf("BOE out: map %u import %u\n",(unsigned)mapped,direct?1u:0u);
+++    id<MTLBuffer> second=nil;
+++    char flags[4096]={};size_t count=sizeof(flags);
+++    if(direct && !sysctlbyname("kern.bootargs",flags,&count,nullptr,0) && boe_page::wantsPair(flags,count)) {
+++        mach_vm_address_t vb=0;mach_vm_size_t sizeB=0;
+++        if(IOConnectMapMemory64(conn,boe_page::MemoryB,mach_task_self(),&vb,&sizeB,
+++                                kIOMapAnywhere|kIOMapInhibitCache)==KERN_SUCCESS &&
+++           sizeB==bytes && boe_page::distinct(va,vb,sizeB)) {
+++            second=c.import((void *)vb,sizeB);
+++            if(second && (second.length!=bytes || second==direct || second==c.output))second=nil;
+++        }
+++        printf("BOE pair: import %u\n",second?1u:0u);
+++    }
++     puts("BOE GPU: ready");
++     Entry slots[4]={};
++@@ -331,5 +344,5 @@
++     // Normal session. Keep serving until the connection closes or a frame fails.
++     for(;;) @autoreleasepool {
++-        NGPWait q={direct?401u:400u}; NGPSwap a={};n=sizeof a;
+++        NGPWait q={second?402u:direct?401u:400u}; NGPSwap a={};n=sizeof a;
++         IOReturn rc=IOConnectCallStructMethod(conn,NGP_METHOD_WAIT_SWAP,&q,sizeof q,&a,&n);
++         if(rc==kIOReturnTimeout)continue;
++@@ -338,5 +351,5 @@
++         unsigned result=23;
++         const unsigned route=a.format>>8;
++-        if((a.format&255u)==NGP_RGBA16F_ENCODED && route<=2 && (!route || direct) && a.address && a.reserved && a.bytes && a.bytes<=(64u<<20) &&
+++        if((a.format&255u)==NGP_RGBA16F_ENCODED && route<=boe_page::PageB && (route<3 || second) && (!route || direct) && a.address && a.reserved && a.bytes && a.bytes<=(64u<<20) &&
++             a.stride<=65536 && !(a.stride&7) && a.address<=UINT64_MAX-a.bytes) {
++             bool hit=false;
++@@ -346,9 +359,6 @@
++             else if(source){++misses;slot={a.reserved,a.address,a.bytes,source,++use};}
++             result=source?0:24;
++-            // 0 staging. 1 same surface twice to verify changed pixels against the shadow.
++-            // 2 direct to firmware scanout, with no full-size intermediate stores.
++             const bool fast=c.useInteger[a.width==1280];
++-            if(!result && route!=2 && !c.run(source,(unsigned)a.stride/8,a.width,a.height,c.output,fast))result=25;
++-            if(!result && route && !c.directRun(source,(unsigned)a.stride/8,a.width,a.height,direct,fast))result=27;
+++            if(!result)result=boe_page::draw(c,source,(unsigned)a.stride/8,a.width,a.height,direct,second,route,fast);
++         }
++         NGPComplete end={a.sequence,result,route};
+diff --git a/patches/boe-graphics/present/output/motion/rc5/BoeFlip.h b/patches/boe-graphics/present/output/motion/rc5/BoeFlip.h
+new file mode 100644
+index 0000000..e5ff9d6
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/BoeFlip.h
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: TB321FU dualboot/splash.h, main.c, NativeLegacyDisplay surveyPipes & BoeReadSync.
++// A single producer owns this state. Zero initialised. All offsets relative to 0xae01000.
++#pragma once
++#include <stdint.h>
++namespace boe_flip {
++enum : uint32_t {
++    A=0xd5100000u,B=0xd6100000u,Bytes=6400u*2560,Base=0xae01000,
++    V0=0x4000,V1=0x6000,Ctl=0x15000,Flush=Ctl+0x18,Intf=0x34000,
++    ProbeB=3,WriteA=4,WriteB=5
++};
++static_assert(A+Bytes<=B && B+Bytes<=A+0x2b00000,"splash partition");
++struct Layout {
++    uint32_t kind,unpack,op,out,ctl,mask,width,rows,stride[2],stage;
++    bool same(const Layout& x) const {
++        return kind==x.kind && unpack==x.unpack && op==x.op && out==x.out &&
++            stride[0]==x.stride[0] && stride[1]==x.stride[1] && ctl==x.ctl && mask==x.mask && width==x.width && rows==x.rows;
++    }
++};
++struct Stamp {
++    uint32_t f[2];
++    uint64_t us;
++    bool passed(const Stamp& previous) const {
++        if(us<previous.us)return false;
++        const uint32_t delta=f[0]-previous.f[0];
++        const uint64_t dt=us-previous.us;
++        // Both halves must have crossed an edge. Bound resets/jumps even across a long idle.
++        return delta && delta==uint32_t(f[1]-previous.f[1]) &&
++            delta<=dt/4000+1 && dt/50000<=delta+1ull;
++    }
++};
++enum Result { Invalid,Wait,Ready };
++template<class IO>
++static bool readConfig(IO& io,uint32_t page,Layout& cfg) {
++    cfg.stage=1;
++    if(!io.on())return false;
++    const uint32_t size=2560u<<16|800u;
++    for(unsigned k=0;k<2;++k) {
++        const uint32_t p=k?V1:V0;
++        cfg.stage=2+k;
++        cfg.stride[k]=io.read(p+0x24);
++        if(io.read(p+0x14)!=page || io.read(p)!=size || io.read(p+0x0c)!=size ||
++           io.read(p+8)!=800*k || (cfg.stride[k]&0xffff)!=6400 || (io.read(p+0x170)&3))return false;
++        const uint32_t out=io.read(p+0x10),kind=io.read(p+0x30),
++                       unpack=io.read(p+0x34),op=io.read(p+0x38);
++        if(!kind || !unpack || (out!=0 && out!=800*k))return false;
++        if(k && (cfg.kind!=kind || cfg.unpack!=unpack || cfg.op!=op))return false;
++        cfg.kind=kind;cfg.unpack=unpack;cfg.op=op;cfg.out=out;
++    }
++    // No third reader: remaining SSPP addresses from surveyPipes. Reject
++    // even stale aliases and nonzero extra surfaces on the two active pipes.
++    cfg.stage=4;
++    const uint32_t other[]={0x8000,0xa000,0x24000,0x26000,0x28000,0x2a000,0x2c000,0x2e000};
++    for(unsigned p:other) {
++        const uint32_t a=io.read(p+0x14),b=io.read(p+0x1c);
++        if(a-A<Bytes || a-B<Bytes || b-A<Bytes || b-B<Bytes)return false;
++    }
++    if(io.read(V0+0x1c) || io.read(V1+0x1c))return false;
++    cfg.stage=5;
++    cfg.ctl=io.read(Ctl+0xf4);
++    if(!cfg.ctl)return false;
++    for(uint32_t i=1;i<6;++i)if(io.read(Ctl+i*0x1000+0xf4))return false;
++    cfg.stage=6;
++    unsigned n=0;
++    cfg.mask=0;
++    for(uint32_t i=0;i<4;++i) {
++        const unsigned p=Intf+i*0x1000;
++        if(!(io.read(p)&1))continue;
++        const uint32_t width=io.read(p+8)>>16,period=io.read(p+12);
++        if(!width || period%width || ++n>2)return false;
++        const uint32_t rows=period/width;
++        if(rows<2560 || rows>4096 || (n>1 && (rows!=cfg.rows || width!=cfg.width)))return false;
++        cfg.mask|=1u<<i;cfg.width=width;cfg.rows=rows;
++    }
++    if(n!=2)return false;
++    cfg.stage=7;return true;
++}
++template<class IO>
++static bool sample(IO& io,const Layout& cfg,Stamp& s) {
++    uint32_t line[2]={},n=0;
++    if(!io.on())return false;
++    for(uint32_t i=0;i<4;++i) {
++        if(!(cfg.mask&(1u<<i)))continue;
++        const unsigned p=Intf+i*0x1000;
++        if(n==2 || !(io.read(p)&1))return false;
++        s.f[n]=io.read(p+0xac);line[n]=io.read(p+0xb0);
++        if(line[n]>=cfg.rows || io.read(p+0xac)!=s.f[n])return false;
++        ++n;
++    }
++    s.us=io.now();
++    const uint32_t diff=line[0]>line[1]?line[0]-line[1]:line[1]-line[0];
++    return n==2 && diff<=cfg.rows/32;
++}
++struct Pair {
++    Layout layout;
++    Stamp anchor;
++    uint32_t submitted,confirmed,fault;
++    bool primed,used,frontB,pending,anchored,retired,probed;
++    unsigned drawing;
++    uint32_t front() const {return frontB?B:A;}
++    uint32_t back() const {return frontB?A:B;}
++    bool active() const {return used && !retired && !fault;}
++    bool atHome() const {return !fault && !drawing && !pending && !frontB;}
++    Result fail(unsigned why) {if(!fault)fault=why;return Invalid;}
++    template<class IO> bool matches(IO& io,uint32_t page) const {
++        Layout now{};
++        return readConfig(io,page,now) && layout.same(now);
++    }
++    // A direct proof on page A is required before prepare(). Never allow an
++    // old route to write A when B may be front, or either page is in flight.
++    template<class IO> unsigned prepare(IO& io) {
++        if(drawing || fault || pending || retired)return 0;
++        Layout now{};Stamp s{};
++        if(!readConfig(io,front(),now) || io.read(Flush)) {
++            if(used)fail(1);
++            else primed=false;
++            return 0;
++        }
++        if(!used) {
++            if(!sample(io,now,s))return 0;
++            if(!primed || !layout.same(now) || !s.passed(anchor)) {
++                if(!primed || !layout.same(now) || s.us-anchor.us>100000) {
++                    primed=true;layout=now;anchor=s;
++                }
++                return 0;
++            }
++            used=true;
++            drawing=ProbeB;return drawing;
++        }
++        if(!now.same(layout)){fail(2);return 0;}
++        drawing=frontB?WriteA:(probed?WriteB:ProbeB);return drawing;
++    }
++    // Asynchronous return to the last complete A. No in-flight GPU writers.
++    template<class IO> bool restore(IO& io) {
++        if(!active() || pending || drawing || !frontB)return false;
++        drawing=WriteA;return publish(io,WriteA,true);
++    }
++    template<class IO> bool publish(IO& io,unsigned route,bool good) {
++        if(!active() || pending || route!=drawing || route!=(frontB?WriteA:(probed?WriteB:ProbeB)))return false;
++        drawing=0;
++        if(!good) {
++            // B never got posted: the original page is still valid. A partially
++            // written A must not be restored or handed to a CPU writer.
++            if(frontB)fail(3);
++            else retired=true;
++            return false;
++        }
++        if(!matches(io,front()) || io.read(Flush) || !io.on()) {fail(4);return false;}
++        const uint32_t target=back();
++        io.barrier();
++        io.write(V0+0x14,target);io.write(V1+0x14,target);
++        io.barrier();io.write(Flush,3);io.barrier();
++        ++submitted;probed=true;pending=true;
++        // Sample AFTER the doorbell: an edge while programming is not a receipt.
++        anchored=sample(io,layout,anchor);
++        return true;
++    }
++    template<class IO> Result poll(IO& io) {
++        if(fault)return Invalid;
++        if(drawing)return Wait;
++        if(!pending)return Ready;
++        if(!io.on() || io.read(Flush))return Wait;
++        Stamp s{};
++        if(!sample(io,layout,s))return Wait;
++        if(!anchored){anchor=s;anchored=true;return Wait;}
++        if(!s.passed(anchor))return Wait;
++        if(!matches(io,back()) || io.read(Flush))return fail(5);
++        io.barrier();
++        frontB=!frontB;pending=false;++confirmed;
++        return Ready;
++    }
++};
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/BoeFlipRoute.h b/patches/boe-graphics/present/output/motion/rc5/BoeFlipRoute.h
+new file mode 100644
+index 0000000..94933e1
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/BoeFlipRoute.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MIT
++// Source: TB321FU BOE ordered worker, NativeGOPWire.h. The kernel chooses the destination.
++#pragma once
++#include <stdint.h>
++#include <string.h>
++namespace boe_page {
++enum : unsigned { MemoryB=2, AProof=1, Direct=2, BProof=3, PageA=4, PageB=5 };
++inline bool wantsPair(const char *p,uint64_t n) {
++    if(!boe_order::profile(p,n))return false;
++    bool found=false,half=false;
++    for(uint64_t i=0; i+1<n;) {
++        if(p[i]==' ' || p[i]=='\t'){++i;continue;}
++        uint64_t first=i;
++        while(i+1<n && p[i]!=' ' && p[i]!='\t')++i;
++        if(i-first>=7 && !memcmp(p+first,"vc-text",7))return false;
++        if(i-first>=8 && !memcmp(p+first,"fb-half=",8)) {
++            if(half || i-first!=9 || p[first+8]!='2')return false;
++            half=true;
++        }
++        if(i-first>=8 && !memcmp(p+first,"boe-flip",8)) {
++            if(found || i-first!=10 || memcmp(p+first,"boe-flip=2",10))return false;
++            found=true;
++        }
++    }
++    return found && half;
++}
++inline bool distinct(uint64_t va,uint64_t vb,uint64_t bytes) {
++    return va && vb && bytes==16384000 && !((va|vb)&16383) &&
++        va<=UINT64_MAX-bytes && vb<=UINT64_MAX-bytes && (va+bytes<=vb || vb+bytes<=va);
++}
++template<typename Converter,typename Buffer>
++int draw(Converter &c,Buffer input,unsigned pitch,unsigned w,unsigned h,Buffer first,Buffer second,
++         unsigned route,bool fast) {
++    if(!input || route>PageB || (route && (!first || input==first || c.output==first)) ||
++       (route>=BProof && (!second || first==second || input==second || c.output==second)))return 23;
++    if((route==0 || route==AProof || route==BProof) && !c.run(input,pitch,w,h,c.output,fast))return 25;
++    if(route==AProof || route==Direct)
++        return c.directRun(input,pitch,w,h,first,fast)?0:27;
++    // A back page needs a complete overwrite. No three-band waits or delta history.
++    if(route>=BProof)
++        return c.run(input,pitch,w,h,route==PageA?first:second,fast)?0:28;
++    return 0;
++}
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/BoeScan.inc b/patches/boe-graphics/present/output/motion/rc5/BoeScan.inc
+new file mode 100644
+index 0000000..73e64b2
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/BoeScan.inc
+@@ -0,0 +1,152 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: BOE NativeLegacyDisplay, board splash, tb321fu power reset handshake.
++// Included once in NativeGOPPresenter.cpp. Mappings live with the boot presenter.
++#include <kern/thread.h>
++#include "BoeFlip.h"
++extern "C" volatile uint32_t native_legacy_splash;
++extern "C" bool tb321fu_bl_screen_off(void);
++extern "C" uint32_t tb321fu_wdt_ending;
++struct BoeScanIO {
++    volatile uint32_t *regs;
++    bool on() const {return regs && !native_legacy_splash && !tb321fu_bl_screen_off();}
++    uint32_t read(unsigned off) const {return regs[off/4];}
++    void write(unsigned off,uint32_t v) {regs[off/4]=v;}
++    void barrier() const {__asm__ volatile("dsb sy" ::: "memory");}
++    uint64_t now() const {
++        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;
++    }
++};
++struct BoeScan {
++    BoeScanIO io;
++    boe_flip::Pair pair;
++    IODeviceMemory *second;
++    IOMemoryMap *view,*mdp;
++    unsigned busy,closing,running;
++    uint64_t stalled;
++    unsigned waited;
++    unsigned admitted;
++    bool enabled() const {return __atomic_load_n(&admitted,__ATOMIC_ACQUIRE)!=0;}
++    bool acquire() {return !__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE);}
++    void release() {
++        __atomic_store_n(&running,pair.active()?1u:0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
++    }
++    bool ending() const {
++        return __atomic_load_n(&closing,__ATOMIC_ACQUIRE) ||
++               __atomic_load_n(&tb321fu_wdt_ending,__ATOMIC_ACQUIRE);
++    }
++    void tell() const {
++        boeLine(15,pair.submitted,pair.confirmed,pair.fault,waited,
++                unsigned(pair.frontB)+2u*pair.pending+4u*pair.retired);
++    }
++    // poll on the held worker, never sleep on its gate or the display work loop.
++    // Start the budget at contention, not submission: UI inactivity is not a timeout.
++    boe_flip::Result drain(bool sleep) {
++        for(unsigned i=0;;++i) {
++            // A suspended panel cannot acknowledge. Defer without spinning or
++            // touching MMIO. Recheck both counters and both pages after wake.
++            if(pair.pending && !io.on()){stalled=0;return boe_flip::Invalid;}
++            auto result=pair.poll(io);
++            if(result!=boe_flip::Wait) {
++                stalled=0;
++                return result;
++            }
++            const auto now=io.now();
++            if(!stalled)stalled=now?now:1;
++            if((now>=stalled && now-stalled>=32000) || i>=32) {
++                pair.fail(6);tell();return boe_flip::Invalid;
++            }
++            if(!sleep)return boe_flip::Wait;
++            ++waited;IOSleep(1);
++        }
++    }
++    boe_flip::Result home(bool sleep) {
++        if(pair.active() && !io.on())return boe_flip::Invalid;
++        auto rc=drain(sleep);
++        if(rc!=boe_flip::Ready || !pair.used || pair.retired)return rc;
++        if(pair.frontB) {
++            if(!pair.restore(io))return pair.fail(7);
++            rc=drain(sleep);
++            if(rc!=boe_flip::Ready)return rc;
++        }
++        if(!pair.atHome() || !pair.matches(io,boe_flip::A) || io.read(boe_flip::Flush))return pair.fail(8);
++        // Keep the proven front under the old writer for the rest of this boot.
++        pair.retired=true;
++        return boe_flip::Ready;
++    }
++    void init();
++    static void monitor(void*,wait_result_t);
++};
++static BoeScan boePages;
++extern "C" bool boe_flip_live(void) {
++    return __atomic_load_n(&boePages.running,__ATOMIC_ACQUIRE)!=0;
++}
++// 1 safe, 0 schedule a nonblocking retry, -1 cannot establish ownership.
++extern "C" int boe_flip_home(bool sleep) {
++    auto &b=boePages;
++    if(!b.enabled())return 1;
++    if(b.ending())return -1;
++    if(!b.acquire())return 0;
++    auto result=b.home(sleep);
++    b.release();
++    return result==boe_flip::Ready?1:result==boe_flip::Wait?0:-1;
++}
++extern "C" bool boe_flip_quiet(void) {
++    auto &b=boePages;
++    if(!b.enabled())return true;
++    __atomic_store_n(&b.closing,1u,__ATOMIC_RELEASE);
++    for(unsigned i=0;i<400;++i) {
++        if(b.acquire()) {
++            const bool safe=b.home(true)==boe_flip::Ready;
++            b.tell();b.release();return safe;
++        }
++        IOSleep(1);
++    }
++    return false;
++}
++void BoeScan::monitor(void*,wait_result_t) {
++    while(__atomic_load_n(&tb321fu_wdt_ending,__ATOMIC_ACQUIRE)!=1)IOSleep(200);
++    const bool ok=boe_flip_quiet();
++    boeLine(16,ok,0);
++    if(ok)__atomic_store_n(&tb321fu_wdt_ending,2u,__ATOMIC_RELEASE);
++    thread_terminate(current_thread());
++}
++void BoeScan::init() {
++    using namespace boe_flip;
++    unsigned pages=0,hz=0,rate=0,half=0,excluded=0;
++    if(boeAddress!=A || native_legacy_splash ||
++       !PE_parse_boot_argn("boe-flip",&pages,4) || pages!=2 ||
++       !PE_parse_boot_argn("vsync",&hz,4) || hz!=120 ||
++       !PE_parse_boot_argn("fb-half-rate",&rate,4) || rate!=60 ||
++       !PE_parse_boot_argn("fb-half",&half,4) || half!=2 ||
++       PE_parse_boot_argn("dpu-scanout",&excluded,4) ||
++       PE_parse_boot_argn("fb-boe-sync",&excluded,4) ||
++       PE_parse_boot_argn("vc-text",&excluded,4) ||
++       PE_parse_boot_argn("data-reset",&excluded,4) || ending())return;
++    static_assert(boeSize==Bytes,"fixed panel");
++    auto *control=IODeviceMemory::withRange(Base,0x38000);
++    mdp=control?control->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
++    OSSafeReleaseNULL(control);
++    if(mdp && mdp->getPhysicalAddress()==Base && mdp->getLength()==0x38000)
++        io.regs=reinterpret_cast<volatile uint32_t*>(mdp->getVirtualAddress());
++    Layout initial{};
++    if(readConfig(io,A,initial) && !io.read(Flush)) {
++        initial.stage=8;
++        second=IODeviceMemory::withRange(B,Bytes);
++        IOByteCount length=0;
++        if(second && second->getLength()==Bytes &&
++           second->getPhysicalSegment(0,&length,kIOMemoryMapperNone)==B && length==Bytes)
++            view=second->map(kIOMapAnywhere|kIOMapInhibitCache);
++        if(view && view->getLength()==Bytes && view->getPhysicalAddress()==B && view->getVirtualAddress()) {
++            initial.stage=9;
++            thread_t thread=nullptr;
++            if(kernel_thread_start(monitor,nullptr,&thread)==KERN_SUCCESS) {
++                thread_deallocate(thread);
++                __atomic_store_n(&admitted,1u,__ATOMIC_RELEASE);
++                boeLine(14,1,initial.mask);return;
++            }
++        }
++    }
++    io.regs=nullptr;OSSafeReleaseNULL(view);OSSafeReleaseNULL(second);OSSafeReleaseNULL(mdp);
++    boeLine(14,0,initial.stage);
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/bench/Motion.h b/patches/boe-graphics/present/output/motion/rc5/bench/Motion.h
+new file mode 100644
+index 0000000..fcedb1d
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/bench/Motion.h
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: BOE RC5 private-window test. Counts application callbacks, not frames.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++enum { Hz=120, PhaseUs=15000000, DurationUs=3*PhaseUs, LimitSeconds=52 };
++typedef struct {
++    unsigned callbacks, draws, shown, late60, late30;
++    uint64_t first, previous, largest;
++} BenchStats;
++typedef struct {
++    unsigned phase, scroll;
++    double x, y;
++} Motion;
++
++// A bounded triangle wave, computed from monotonic elapsed time instead of
++// advancing by one step per callback. No backlog or catch-up work.
++static inline double sweep(uint64_t t,uint64_t period) {
++    uint64_t x=t%period;
++    return 2.0*(double)(x<=period/2?x:period-x)/(double)period;
++}
++static inline bool planMotion(uint64_t us,Motion *m) {
++    if(us>=DurationUs)return false;
++    unsigned p=(unsigned)(us/PhaseUs);
++    uint64_t local=us%PhaseUs;
++    m->phase=p;
++    m->x=p==1?0.5:sweep(local, p==0?2000000:1400000);
++    m->y=p==2?sweep(local,2100000):0.5;
++    // 780 or 2160 points per second. 32 repeated rows of 40 points.
++    m->scroll=p==0?0:(unsigned)((local*(p==1?780:2160)/1000000)%1280);
++    return true;
++}
++static inline void recordUpdate(BenchStats *s,uint64_t us,bool visible) {
++    if(s->callbacks) {
++        const uint64_t delta=us-s->previous;
++        if(delta>s->largest)s->largest=delta;
++        s->late60+=delta>16666;
++        s->late30+=delta>33333;
++    } else s->first=us;
++    ++s->callbacks;
++    s->shown+=visible;
++    s->previous=us;
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/bench/analyse.py b/patches/boe-graphics/present/output/motion/rc5/bench/analyse.py
+new file mode 100644
+index 0000000..e030f6d
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/bench/analyse.py
+@@ -0,0 +1,264 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: local BOE RC5 BoeScan.inc, NativeGOPPresenter.cpp, boe-present.mm and boe-bench.m.
++"""Offline only. Summarise numeric diagnostics from one saved boot log. No raw text in output."""
++import json
++from pathlib import Path
++import re
++import stat
++import sys
++
++U32 = (1 << 32) - 1
++U64 = (1 << 64) - 1
++FIELDS = {
++    1:'aperture', 2:'transition wrong', 3:'written compare', 4:'block_bytes check_us write_us',
++    5:'staged deltas proofs direct bad', 6:'checked changed direct_wait_us direct_check_us',
++    7:'native scaled wait_us write_us rejected', 8:'service', 9:'status wait_us',
++    10:'presented early lead_us queued_us over_budget', 11:'last_fault last_wait_us rejoin recovered stale',
++    12:'unpublished expired late_ok late_us late_reject', 14:'admitted detail',
++    15:'submitted confirmed fault waited flags', 16:'quiet',
++}
++TAGS = {
++    'session':'BOE trial: session 5', 'desktop':'BOE trial: desktop confirmed',
++    'landscape':'BOE trial: landscape #', 'skipped':'BOE trial: skipped #',
++    'launch':'BOE trial: bench start', 'observe':'BOE trial: observe',
++    'sync_fs':'BOE timed: sync # rc #',
++    'bench_start':'BOE bench: 0 # # # #', 'phase':'BOE bench: 1 # # # # # # # #',
++    'beat':'BOE bench: 2 # # #', 'bench_end':'BOE bench: 3 #', 'bench_exit':'BOE bench: exit #',
++    'import_B':'BOE pair: import #', 'map_A':'BOE out: map # import #',
++    'worker_start':'BOE GPU: start','worker_ready':'BOE GPU: ready','worker_exit':'BOE GPU: exit #',
++    'worker_return':'BOE GPU: return #','active':'BOE GPU: active # #','imports':'BOE GPU: imports # #',
++    'test':'BOE GPU: test # pixels # bad # us #','choose':'BOE GPU: choose # # # # #',
++    'mismatch':'BOE GPU: mismatch # #','jobs':'BOE GPU: jobs # source # us #',
++    'sync':'BOE sync: # # # # # #','order':'BOE order: RAM # # # # #',
++    'retired':'BOE order: retired # # #','order_budget':'BOE order: budget # #',
++    'copies':'BOE perf: copies # total # late60 # late30 # wait # map # release # full #',
++    'fence':'tb321fu display: held fence checked # waited #, # ms longest # us, given up #',
++    'metal':'tb321fu gpu: metal jobs, timed # stamped #, over 8 ms # 16 ms # 33 ms # 100 ms #, longest # us, slow #',
++}
++NUMBER = rb'([0-9]{1,20})'
++PATTERNS = [(tag,re.compile(rb'\b'+re.escape(fmt.encode()).replace(rb'\#',NUMBER)+rb'[ \t\r\n]*\Z'))
++            for tag,fmt in TAGS.items()]
++WIRE = re.compile(rb'\bBO7 ([1-9][0-9]?) '+b' '.join([NUMBER]*5)+rb'[ \t\r\n]*\Z')
++
++
++def valid(tag,n):
++    if tag=='bench_start':
++        return n[:2]==[45,120] and 405<=n[2]<=830 and 260<=n[3]<=544
++    if tag=='phase':
++        phase,total,span,draws,gap,late60,late30,shown=n
++        return (1<=phase<=3 and total<=60000 and shown<=total and draws<=100000
++                and gap<=span<15000000 and 0<=late30<=late60<=max(0,total-1)
++                and (total>=2 or not (span or gap)) and (not total or total==1 or span>0))
++    if tag=='beat':
++        return 0<n[0]<45000000 and n[1]==1+n[0]//15000000 and 1<=n[2]<=60000
++    if tag=='bench_end':
++        return 45000000<=n[0]<=52000000
++    if tag in ('worker_exit','worker_return','bench_exit','landscape','skipped'):
++        return n[0]<=255
++    if tag in ('import_B','active'):
++        return max(n)<=1
++    if tag=='map_A':
++        return n[0]<=U32 and n[1]<=1 and not all(n)
++    if tag=='jobs':
++        return 0<n[0]<=U32 and n[1] in (1280,1600) and n[2]<=U32
++    if tag in ('test','choose','order','mismatch','retired','order_budget'):
++        return n[0] in (1280,1600) and max(n)<=U32
++    if tag=='sync':
++        return n[0]>0 and n[1]+n[3]==n[0] and n[2]<=n[0] and n[5]<=n[0]
++    return True
++
++
++def parse(line):
++    """Return an allowlisted (name or BO7 integer ID, integer list), otherwise None."""
++    if not isinstance(line,(bytes,str)) or len(line)>4096:
++        return None
++    if isinstance(line,str):
++        line=line.encode('utf8','replace')
++    if len(line)>4096 or b'\0' in line:
++        return None
++    match=WIRE.search(line)
++    if match:
++        kind,*numbers=map(int,match.groups())
++        if kind not in FIELDS or max(numbers)>U64:
++            return None
++        size=len(FIELDS[kind].split())
++        if any(numbers[size:]):
++            return None
++        if kind in (1,8,16) and numbers[0]>1:
++            return None
++        if kind==14:
++            enabled,detail=numbers[:2]
++            if not ((enabled==1 and detail in (3,5,6,9,10,12)) or (enabled==0 and 1<=detail<=9)):
++                return None
++        if kind==15:
++            sent,done,error,_,flags=numbers
++            if max(numbers)>U32 or flags>7 or error>8:
++                return None
++            if ((sent-done)&U32)!=((flags>>1)&1) or (flags&1)!=(done&1):
++                return None
++            if flags&4 and flags&3:
++                return None
++        return kind,numbers[:size]
++    if b'BOE ' not in line and b'tb321fu ' not in line:
++        return None
++    for tag,pattern in PATTERNS:
++        match=pattern.search(line)
++        if match:
++            numbers=list(map(int,match.groups()))
++            if all(n<=U64 for n in numbers) and valid(tag,numbers):
++                return tag,numbers
++            return None
++    return None
++
++
++def analyse(lines):
++    # Constant-space processing: latest boot, bounded phase and width buckets.
++    seen={}
++    reports={}
++    worker={}
++    samples={}
++    phases=[]
++    admission=None
++    previous=None
++    changes=0
++    fault=0
++    rejected=0
++    inconsistent=False
++    status16=None
++    launched=False
++    closed=False
++    after_bench=False
++    active_receipts=0
++    in_test=[]
++    session_no=1
++    for raw in lines:
++        record=parse(raw)
++        if record is None:
++            if isinstance(raw,(str,bytes)) and len(raw)<=4096:
++                line=raw.encode('utf8','replace') if isinstance(raw,str) else raw
++                if re.search(rb'\bBO7 1[456] ',line) or b'BOE bench:' in line:
++                    rejected+=1
++            continue
++        tag,n=record
++        # BO7 14 is emitted early, before the console session and BO7 1.
++        if (tag==14 and (admission is not None or 'session' in seen or 1 in reports or status16 is not None)
++                or tag=='session' and 'session' in seen or tag==1 and 1 in reports):
++            seen.clear();reports.clear();worker.clear();samples.clear();phases.clear();in_test.clear()
++            admission=previous=status16=None
++            changes=fault=rejected=active_receipts=0
++            inconsistent=launched=closed=after_bench=False
++            session_no+=1
++        seen[tag]=seen.get(tag,0)+1
++        if isinstance(tag,int):
++            reports[tag]=dict(zip(FIELDS[tag].split(),n))
++            if tag==14:
++                admission=bool(n[0])
++            elif tag==15:
++                sent,done,error,waited,flags=n
++                if previous is not None:
++                    delta=(done-previous[1])&U32
++                    if delta>0x7fffffff or ((sent-previous[0])&U32)>0x7fffffff:
++                        inconsistent=True
++                    else:
++                        changes+=delta
++                else:
++                    changes=done
++                if admission is False or status16 is not None:
++                    inconsistent=True
++                previous=n
++                fault=fault or error
++                if launched and not closed and 'bench_exit' not in seen:
++                    if not in_test:
++                        in_test.append(changes)
++                    active_receipts=changes-in_test[0]
++            elif tag==16:
++                status16=bool(n[0])
++            continue
++        if tag=='bench_start':
++            if launched or closed:
++                inconsistent=True
++            launched=True
++        elif tag=='phase':
++            step,count,span,draws,largest,late60,late30,visible=n
++            if not launched or step!=len(phases)+1 or closed:
++                inconsistent=True
++                continue
++            phases.append(dict(phase=step,callbacks=count,callback_span_us=span,view_draws=draws,
++                               callbacks_per_second=round((count-1)*1000000/span,2) if span else None,
++                               longest_gap_us=largest,gaps_over_16ms7=late60,gaps_over_33ms3=late30,
++                               visible_callbacks=visible))
++        elif tag=='bench_end':
++            closed=True
++        elif tag=='bench_exit':
++            if n[0]==0 and closed:
++                after_bench=True
++        elif tag=='jobs':
++            job,width,us=n
++            bucket=samples.setdefault(width,dict(count=0,last_job=0,sum_us=0,max_us=0))
++            if job<=bucket['last_job']:
++                continue
++            bucket['last_job']=job
++            bucket['count']+=1
++            bucket['sum_us']+=us
++            bucket['max_us']=max(bucket['max_us'],us)
++        elif tag=='worker_start':
++            samples.clear()
++        elif tag in ('order','choose','test'):
++            worker[tag+'_'+str(n[0])]=n[1:]
++            continue
++        worker[tag]=n
++    stamp=reports.get(15,{})
++    flags=stamp.get('flags',0)
++    complete=after_bench and len(phases)==3 and worker.get('bench_exit')==[0] and all(
++        phase['callbacks']>1 and phase['view_draws'] and phase['visible_callbacks'] for phase in phases)
++    # Admission, a worker memory import and even a doorbell do not prove a flip.
++    proof=bool(admission and changes and not inconsistent)
++    quiet=bool(admission and status16 and previous is not None and not (flags&3) and not fault and not inconsistent)
++    return dict(
++        session=session_no, rejected_records=rejected, inconsistent=inconsistent,
++        desktop_confirmed='desktop' in seen, skip_code=worker.get('skipped',[None])[0],
++        flip=dict(admitted=admission,admission_detail=reports.get(14,{}).get('detail'),
++                  import_B=worker.get('import_B',[None])[0],receipt_reports=seen.get(15,0),
++                  B_confirmed=proof,alternating_confirmed=proof and changes>=2,
++                  confirmed_during_motion_delta=active_receipts if admission and in_test and not inconsistent else None,
++                  last=stamp or None,first_fault=fault or None,
++                  B_front=bool(flags&1) if previous is not None else None,
++                  pending=bool(flags&2) if previous is not None else None,
++                  retired=bool(flags&4) if previous is not None else None,
++                  shutdown_ack=status16,shutdown_with_A_evidence=quiet),
++        animation=dict(complete=complete and not inconsistent,phases=phases,
++                       exit_code=worker.get('bench_exit',[None])[0],
++                       runtime_us=worker.get('bench_end',[None])[0],heartbeats=seen.get('beat',0)),
++        gpu=dict(BO7={str(k):v for k,v in reports.items() if k<14},
++                 fallback_records=seen.get(9,0),job_samples={str(k):v for k,v in samples.items()},
++                 worker={k:v for k,v in worker.items() if k not in
++                         ('bench_start','phase','beat','bench_end','bench_exit')}),
++        visible_fps=None,tearing_measured=False,bootloader_return_verified=False)
++
++
++def read_lines(file):
++    # Discard a whole oversized record, including a plausible-looking tail.
++    while True:
++        raw=file.readline(4097)
++        if not raw:
++            return
++        if len(raw)>4096:
++            while raw and not raw.endswith(b'\n'):
++                raw=file.readline(4097)
++            continue
++        yield raw
++
++
++def main():
++    if len(sys.argv)!=2:
++        sys.exit('Usage: python3 -IB analyse.py LOCAL_CONSOLE_LOG')
++    path=Path(sys.argv[1])
++    if str(path).startswith(('//','\\\\')) or not stat.S_ISREG(path.lstat().st_mode):
++        sys.exit('Expected an existing regular local file')
++    with path.open('rb') as file:
++        print(json.dumps(analyse(read_lines(file)),indent=2,sort_keys=True))
++
++
++if __name__=='__main__':
++    main()
+diff --git a/patches/boe-graphics/present/output/motion/rc5/bench/boe-bench.m b/patches/boe-graphics/present/output/motion/rc5/bench/boe-bench.m
+new file mode 100644
+index 0000000..8e1c7ae
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/bench/boe-bench.m
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: local TB321FU BOE RC5 diagnostic. User-session AppKit only.
++#import <AppKit/AppKit.h>
++#import <CoreGraphics/CoreGraphics.h>
++#include <signal.h>
++#include <time.h>
++#include <stdio.h>
++#include <unistd.h>
++#include "Motion.h"
++
++static uint64_t micros(void){return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)/1000;}
++static void deadline(int signo){(void)signo;_exit(124);}
++static void rect(CGContextRef ctx,CGFloat x,CGFloat y,CGFloat w,CGFloat h,CGFloat r,CGFloat g,CGFloat b) {
++    CGContextSetRGBFillColor(ctx,r,g,b,1);
++    CGContextFillRect(ctx,CGRectMake(x,y,w,h));
++}
++
++@interface BenchView:NSView {
++@public
++    Motion state;
++    BenchStats samples[3];
++}
++@end
++
++@implementation BenchView
++- (BOOL)isOpaque{return YES;}
++- (BOOL)isFlipped{return YES;}
++- (void)drawRect:(NSRect)dirty {
++    (void)dirty;
++    const unsigned p=state.phase;
++    ++samples[p].draws;
++    CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
++    CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
++    rect(ctx,0,0,w,h,0.045,0.082,0.13);
++    // The diagonal and crossed boundaries make spatial discontinuities visible.
++    CGContextSaveGState(ctx);
++    CGContextClipToRect(ctx,CGRectMake(0,54,w,h-54));
++    for(unsigned i=0;i<1+(unsigned)(h/40);++i) {
++        const unsigned k=(i+state.scroll/40)%32;
++        const CGFloat y=54+40*i-state.scroll%40;
++        rect(ctx,0,y,w,39,0.08,0.14+(k%4)*0.018,0.21+(k%3)*0.02);
++        rect(ctx,22,y+11,18,18,0.28,0.82,0.73);
++        rect(ctx,56,y+12,w*(0.19+(k*7%11)*0.026),5,0.79,0.87,0.93);
++        rect(ctx,56,y+22,w*(0.09+(k*5%7)*0.016),4,0.39,0.52,0.66);
++        const CGFloat t=k>16?32-k:k;
++        rect(ctx,w*(0.68+0.015*t),y,4,40,0.96,0.72,0.35);
++    }
++    CGContextRestoreGState(ctx);
++    rect(ctx,0,0,w,54,0.045,0.082,0.13);
++    rect(ctx,0,51,w,3,0.28,0.82,0.73);
++    NSString *title=p==0?@"Y700    1 / 3    窗口移动":p==1?@"Y700    2 / 3    内容滚动":@"Y700    3 / 3    快速滚动与移动";
++    [title drawAtPoint:NSMakePoint(18,15) withAttributes:@{
++        NSFontAttributeName:[NSFont systemFontOfSize:16 weight:NSFontWeightSemibold],
++        NSForegroundColorAttributeName:NSColor.whiteColor}];
++    [@"自动关闭" drawAtPoint:NSMakePoint(w-82,17) withAttributes:@{
++        NSFontAttributeName:[NSFont systemFontOfSize:13],
++        NSForegroundColorAttributeName:NSColor.whiteColor}];
++}
++@end
++
++@interface Runner:NSObject {
++@public
++    NSPanel *window;
++    BenchView *view;
++    NSRect area;
++    uint64_t start;
++    unsigned reports,nextBeat;
++}
++@end
++
++@implementation Runner
++- (void)step:(NSTimer *)timer {
++    @autoreleasepool {
++        uint64_t elapsed=micros()-start;
++        while(reports<3 && elapsed>=(reports+1u)*PhaseUs) {
++            BenchStats b=view->samples[reports];
++            printf("BOE bench: 1 %u %u %llu %u %llu %u %u %u\n",reports+1,b.callbacks,
++                   (unsigned long long)(b.previous-b.first),b.draws,
++                   (unsigned long long)b.largest,b.late60,b.late30,b.shown);
++            ++reports;
++        }
++        Motion m={};
++        if(!planMotion(elapsed,&m)) {
++            [timer invalidate];
++            [window orderOut:nil];
++            [window close];
++            printf("BOE bench: 3 %llu\n",(unsigned long long)(micros()-start));
++            _exit(0);
++        }
++        bool first=!view->samples[m.phase].callbacks;
++        view->state=m;
++        if(first || m.phase!=1) {
++            CGFloat x=area.origin.x+m.x*(area.size.width-window.frame.size.width);
++            CGFloat y=area.origin.y+m.y*(area.size.height-window.frame.size.height);
++            [window setFrameOrigin:NSMakePoint(floor(x),floor(y))];
++        }
++        if(first || m.phase!=0) {
++            view.needsDisplay=YES;
++            [window displayIfNeeded];
++        }
++        recordUpdate(&view->samples[m.phase],elapsed,
++                     window.isVisible && (window.occlusionState&NSWindowOcclusionStateVisible));
++        if(elapsed>=nextBeat) {
++            printf("BOE bench: 2 %llu %u %u\n",(unsigned long long)elapsed,
++                   m.phase+1,view->samples[m.phase].callbacks);
++            nextBeat=(unsigned)(elapsed/5000000+1)*5000000;
++        }
++    }
++}
++@end
++
++int main(void) {
++    // The timer is process-local and remains armed even if WindowServer hangs.
++    struct sigaction sa={}; sa.sa_handler=deadline;
++    sigset_t mask;
++    if(sigemptyset(&sa.sa_mask)||sigaction(SIGALRM,&sa,NULL)||sigemptyset(&mask)||
++       sigaddset(&mask,SIGALRM)||sigprocmask(SIG_UNBLOCK,&mask,NULL))return 71;
++    alarm(LimitSeconds);
++    if(getuid()!=501 || geteuid()!=501)return 72;
++    setvbuf(stdout,NULL,_IONBF,0);
++    @autoreleasepool {
++        NSApplication *app=[NSApplication sharedApplication];
++        if(![app setActivationPolicy:NSApplicationActivationPolicyAccessory])return 73;
++        [app finishLaunching];
++        Runner *runner=[Runner new];
++        NSRect area=NSInsetRect(NSScreen.mainScreen.visibleFrame,12,12);
++        if(area.size.width<512 || area.size.height<340)return 74;
++        const unsigned width=(unsigned)MIN(830.0,MAX(405.0,area.size.width*0.64));
++        const unsigned height=(unsigned)MIN(544.0,MAX(260.0,area.size.height*0.62));
++        NSRect box=NSMakeRect(area.origin.x,NSMidY(area)-height/2.0,width,height);
++        NSPanel *panel=[[NSPanel alloc] initWithContentRect:box
++                    styleMask:NSWindowStyleMaskNonactivatingPanel|NSWindowStyleMaskBorderless
++                    backing:NSBackingStoreBuffered defer:NO];
++        if(!panel)return 75;
++        panel.releasedWhenClosed=NO;
++        panel.hidesOnDeactivate=NO;
++        panel.restorable=NO;
++        panel.excludedFromWindowsMenu=YES;
++        panel.ignoresMouseEvents=YES;
++        panel.hasShadow=NO;
++        panel.opaque=YES;
++        panel.animationBehavior=NSWindowAnimationBehaviorNone;
++        panel.level=NSFloatingWindowLevel;
++        BenchView *view=[[BenchView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
++        panel.contentView=view;
++        runner->window=panel;
++        runner->view=view;
++        runner->area=area;
++        [panel orderFrontRegardless];
++        printf("BOE bench: 0 45 %u %u %u\n",Hz,width,height);
++        runner->start=micros();
++        runner->nextBeat=5000000;
++        NSTimer *timer=[NSTimer scheduledTimerWithTimeInterval:1.0/Hz target:runner
++                          selector:@selector(step:) userInfo:nil repeats:YES];
++        timer.tolerance=0.00025;
++        [app run];
++        return 76;
++    }
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/bench/test-bench.py b/patches/boe-graphics/present/output/motion/rc5/bench/test-bench.py
+new file mode 100644
+index 0000000..8800627
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/bench/test-bench.py
+@@ -0,0 +1,93 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: synthetic BO7 records, BOE RC5 desktop benchmark.
++"""Portable host checks only. Never executes the cross-compiled Mach-O."""
++from pathlib import Path
++import io
++import json
++import os
++import runpy
++import subprocess as sp
++import sys
++import tempfile
++
++HERE=Path(__file__).resolve().parent
++assert __debug__
++module=runpy.run_path(str(HERE/'analyse.py'))
++analyse,parse,read_lines=(module[name] for name in ('analyse','parse','read_lines'))
++yes='BO7 14 1 6 0 0 0'
++no='BO7 14 0 3 0 0 0'
++first='BO7 15 1 0 0 0 2'
++one='BO7 15 2 1 0 3 3'
++both='BO7 15 3 2 0 5 2'
++end='BO7 15 66 66 0 201 4'
++ack='BO7 16 1 0 0 0 0'
++error='BO7 15 2 1 6 50 3'
++imported='BOE pair: import 1'
++start='BOE bench: 0 45 120 800 400'
++stages=[f'BOE bench: 1 {p} 1200 14992000 890 46000 123 12 1150' for p in range(1,4)]
++complete=['BOE bench: 3 45000500','BOE bench: exit 0']
++good=[yes,'BO7 1 1 0 0 0 0','BOE trial: session 5','BOE trial: desktop confirmed','BOE GPU: start',
++      'BOE out: map 0 import 1',imported,'BOE GPU: ready','BOE trial: bench start',start,first,one,
++      'BOE bench: 2 5000090 1 412',stages[0],both,
++      'BOE GPU: jobs 64 source 1280 us 1444','BO7 5 2 1 1 3 0','BO7 7 64 2 10620 1931 0',
++      'BOE sync: 1024 920 71 104 8333 933',stages[1],'BO7 15 64 63 0 190 3',
++      stages[2],*complete,'BOE trial: observe',end,ack]
++text=('private not logged\n'+'\n'.join('private-prefix '+s for s in good)+'\n').encode()
++data=analyse(read_lines(io.BytesIO(text)))
++assert data['desktop_confirmed'] and data['animation']['complete'] and data['animation']['heartbeats']==1
++assert data['animation']['phases'][0]['callbacks_per_second']==79.98
++assert data['gpu']['BO7']['7']['native']==64 and data['gpu']['BO7']['5']['bad']==0
++assert data['gpu']['job_samples']['1280']['sum_us']==1444
++assert data['flip']['alternating_confirmed'] and data['flip']['shutdown_with_A_evidence']
++assert data['flip']['confirmed_during_motion_delta']==63 and not data['flip']['pending']
++assert not data['visible_fps'] and not data['tearing_measured'] and not data['bootloader_return_verified']
++assert 'private' not in json.dumps(data)
++
++
++def flip(*lines):
++    return analyse(lines)['flip']
++
++
++assert not flip(imported)['B_confirmed']
++assert not flip(yes,imported,first)['B_confirmed']
++assert not flip(no,imported,both)['B_confirmed']
++assert flip(yes,first,one)['B_confirmed'] and not flip(yes,one)['alternating_confirmed']
++assert flip(yes,one,error)['first_fault']==6 and not flip(yes,error,ack)['shutdown_with_A_evidence']
++assert not flip(yes,both,ack)['shutdown_with_A_evidence']
++assert not flip(yes,both,first)['B_confirmed']
++assert not flip(yes,first,one,no)['B_confirmed']
++assert not flip(yes,first,one,ack,'BOE trial: session 5','BOE trial: session 5')['B_confirmed']
++assert flip(yes,'BO7 15 0 4294967295 0 1 3','BO7 15 1 0 0 2 2')['alternating_confirmed']
++for incomplete in ([start], [start,*stages,'BOE bench: exit 124'], [start,*complete],
++                   [start,stages[1],*stages,*complete], [start,*stages,*complete[:-1]],
++                   [start,*[s[:-4]+'0' for s in stages],*complete]):
++    assert not analyse(incomplete)['animation']['complete']
++for bad in ['BO7 14 1 0 0 0 0','BO7 14 1 16 0 0 0','BO7 14 0 99 0 0 0','BO7 15 2 1 0 4 2',
++            'BO7 15 2 0 0 0 0','BO7 15 2 1 0 0 7','BO7 15 1 1 0 0 0','BO7 16 1 1 0 0 0',
++            'BO7 7 1 2 3 4 18446744073709551616','BO7 13 1 1 1 1 1',yes+' private',yes+'\0',
++            'BOE bench: exit -1','BOE bench: 0 45 120 111 400','BOE GPU: jobs 5 source 99 us 1',
++            'BOE bench: 1 2 10 12 15 25 4 1 2','BOE bench: 3 55000000','BOE pair: import 3']:
++    assert parse(bad) is None,bad
++assert not list(read_lines(io.BytesIO(b'x'*10000+yes.encode()+b'\n')))
++print('PASS BO7 14/15/16 admission, latch, wrap, faults, session isolation, worker counters and malformed records')
++
++source=(HERE/'boe-bench.m').read_text()
++for token in ('panel.ignoresMouseEvents=YES','NSWindowStyleMaskNonactivatingPanel','alarm(LimitSeconds)',
++              'panel.restorable=NO','[window close]','getuid()!=501','geteuid()!=501'):
++    assert token in source
++for token in ('NSPasteboard','CGEvent','NSUserDefaults','NSWorkspace','fopen(','NSFileManager','CGWindowList',
++              'orderFront:nil','activateIgnoringOtherApps','system(','popen(','/'+'Users/','/private/var'):
++    assert token not in source
++print('PASS benchmark application restrictions')
++
++with tempfile.TemporaryDirectory() as folder:
++    env=dict(os.environ,TMPDIR=folder,HOME=folder,LANG='C.UTF-8')
++    p=Path(folder)/'fixture.log'
++    p.write_bytes(text)
++    assert json.loads(sp.check_output([sys.executable,'-IB',HERE/'analyse.py',p],env=env))==data
++    exe=Path(folder)/'motion'
++    sp.run(['clang','-std=c17','-O1','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
++            '-fno-sanitize-recover=all', HERE/'test-motion.c','-o',exe],cwd=folder,env=env,check=True,timeout=30)
++    sp.run([exe],cwd=folder,env=env,check=True,timeout=15)
++print('PASS offline parser CLI and synthetic motion logic, clang ASan+UBSan')
+diff --git a/patches/boe-graphics/present/output/motion/rc5/bench/test-motion.c b/patches/boe-graphics/present/output/motion/rc5/bench/test-motion.c
+new file mode 100644
+index 0000000..c7123d2
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/bench/test-motion.c
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: local RC5 private-window motion and timer logic. No UI or panel access.
++#include "Motion.h"
++#include <assert.h>
++#include <stdio.h>
++int main(void) {
++    Motion m={0};
++    assert(Hz==120 && DurationUs==45000000 && LimitSeconds==52);
++    assert(planMotion(0,&m) && m.phase==0 && m.x==0 && m.y==0.5);
++    assert(planMotion(1000000,&m) && m.x==1);
++    assert(planMotion(14999999,&m) && m.phase==0);
++    assert(planMotion(15000000,&m) && m.phase==1 && m.x==0.5);
++    assert(planMotion(16000000,&m) && m.scroll==780);
++    assert(planMotion(30000000,&m) && m.phase==2 && m.x==0);
++    assert(planMotion(31000000,&m) && m.scroll==880);
++    assert(planMotion(44999999,&m) && m.phase==2);
++    assert(!planMotion(DurationUs,&m) && !planMotion(UINT64_MAX,&m));
++    for(int i=0;i<3;++i) {
++        const unsigned rate=i==0?120:i==1?60:30;
++        BenchStats stats[3]={0};
++        for(uint64_t k=0;k<45u*rate;++k) {
++            uint64_t t=k*1000000/rate;
++            assert(planMotion(t,&m));
++            assert(m.phase==k/(15u*rate) && m.scroll<1280);
++            assert(m.x>=0 && m.x<=1 && m.y>=0 && m.y<=1);
++            recordUpdate(&stats[m.phase],t,true);
++        }
++        for(unsigned p=0;p<3;++p){
++            BenchStats s=stats[p];
++            assert(s.callbacks==rate*15 && s.shown==s.callbacks);
++            assert(s.largest==(1000000+rate-1)/rate);
++            assert(s.late30<=s.late60);
++        }
++    }
++    BenchStats delayed={0};
++    recordUpdate(&delayed,0,false);
++    recordUpdate(&delayed,16667,true);
++    recordUpdate(&delayed,50001,true);
++    recordUpdate(&delayed,61001,false);
++    assert(delayed.callbacks==4 && delayed.shown==2 && delayed.largest==33334);
++    assert(delayed.late60==2 && delayed.late30==1);
++    puts("PASS bounded 45-second trajectory, 9450 synthetic callbacks, timing and occlusion counters");
++    return 0;
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/test-flip.cpp b/patches/boe-graphics/present/output/motion/rc5/test-flip.cpp
+new file mode 100644
+index 0000000..b4f0bc8
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/test-flip.cpp
+@@ -0,0 +1,345 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: TB321FU BOE RC5 BoeFlip.h. Host-only simulated register file.
++// Test the real Pair transition code, not Metal, MMIO or actual panel timing.
++#include "BoeFlip.h"
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++using namespace boe_flip;
++[[noreturn]] void fail(const char *what,int line) {
++    std::fprintf(stderr,"FAIL flip line %d (%s)\n",line,what);
++    std::exit(1);
++}
++#define CHECK(expr) do { if(!(expr))fail(#expr,__LINE__); } while(false)
++static_assert(Base+V0+0x14==0x0ae05014 && Base+V1+0x14==0x0ae07014 && Base+Flush==0x0ae16018);
++static_assert(A==0xd5100000 && B==0xd6100000 && Bytes==16384000);
++static_assert(ProbeB==3 && WriteA==4 && WriteB==5);
++constexpr unsigned left=Intf+0x1000,right=Intf+0x2000,width=900,rows=2700;
++constexpr unsigned frame=0xac,line=0xb0,source=0x14;
++constexpr uint32_t shape=(2560u<<16)|800;
++struct Sim {
++    // Only simulated registers. Pending source readbacks can show the new page
++    // even before either interface has started scanning it.
++    std::vector<uint32_t> bank=std::vector<uint32_t>((Intf+0x4000)/4);
++    uint32_t visible=A, target=0, writes=0, phase=0;
++    bool powered=true, edgeAtFlush=false, torn=false, busyAtCheck=false;
++    uint64_t us=100;
++    uint32_t &reg(unsigned p) {
++        CHECK(!(p&3) && p/4<bank.size());
++        return bank[p/4];
++    }
++    Sim() {
++        for(unsigned p:{V0,V1}) {
++            reg(p)=reg(p+12)=shape;
++            reg(p+8)=reg(p+16)=(p==V0?0:800);
++            reg(p+source)=A;
++            reg(p+0x24)=6400;
++            reg(p+0x30)=0x236ff;
++            reg(p+0x34)=0x03020100;
++            reg(p+0x38)=0;
++        }
++        reg(Ctl+0xf4)=3;
++        for(unsigned p:{left,right}) {
++            reg(p)=1;
++            reg(p+8)=width<<16;
++            reg(p+12)=rows*width;
++            reg(p+frame)=(p==left?42:4711); // Only the deltas must agree.
++            reg(p+line)=400;
++        }
++    }
++    void advance(unsigned count=1) {
++        us+=uint64_t(count)*8333;
++        reg(left+frame)+=count;
++        reg(right+frame)+=count;
++    }
++    void latch() {
++        CHECK(phase==6 && target==reg(V0+source) && target==reg(V1+source));
++        reg(Flush)=0;
++        advance();
++        visible=target;
++    }
++    bool on() const {return powered;}
++    uint64_t now() const {return us;}
++    uint32_t read(unsigned p) {
++        CHECK(powered && (phase==0 || phase==6));
++        if(torn && p==right+frame)return reg(p)++;
++        if(busyAtCheck && p==V0+source)reg(Flush)=3;
++        return reg(p);
++    }
++    // Each commit is exactly: fence, VIG0, VIG1, fence, CTL flush, fence.
++    // A further fence is required after the matching scanout is confirmed.
++    void barrier() {
++        CHECK(powered);
++        if(phase==0) {
++            CHECK(!reg(Flush) && reg(V0+source)==visible && reg(V1+source)==visible);
++            phase=1;
++        } else if(phase==3)phase=4;
++        else if(phase==5)phase=6;
++        else {
++            CHECK(phase==6 && !reg(Flush) && visible==target);
++            phase=0;
++        }
++    }
++    void write(unsigned p,uint32_t v) {
++        CHECK(powered);
++        if(phase==1) {
++            CHECK(p==V0+source && v==(visible==A?B:A));
++            target=v;
++        } else if(phase==2)CHECK(p==V1+source && v==target);
++        else {
++            CHECK(phase==4 && p==Flush && v==3 && !reg(p));
++            if(edgeAtFlush)advance();
++        }
++        reg(p)=v;
++        ++phase;
++        ++writes;
++    }
++};
++
++struct Rig {
++    Sim io{};
++    Pair p{};
++    void start() {
++        CHECK(p.atHome() && !p.active() && p.front()==A && p.back()==B);
++        CHECK(!p.restore(io) && !p.publish(io,ProbeB,true) && p.poll(io)==Ready);
++        CHECK(p.prepare(io)==0 && p.primed && !p.used);
++        CHECK(p.prepare(io)==0 && !io.writes);
++        io.advance();
++        CHECK(p.prepare(io)==ProbeB && p.drawing==ProbeB && p.active() && !p.atHome());
++        CHECK(!p.prepare(io) && !p.restore(io) && !p.publish(io,WriteB,true));
++        CHECK(p.drawing==ProbeB && !io.writes && p.poll(io)==Wait);
++    }
++    void submit(unsigned route) {
++        uint32_t writes=io.writes,sent=p.submitted,done=p.confirmed;
++        CHECK(p.drawing==route && !p.pending && p.front()==io.visible);
++        CHECK(p.back()==(route==WriteA?A:B));
++        CHECK(p.publish(io,route,true));
++        CHECK(io.phase==6 && io.writes==writes+3 && !p.drawing && p.pending && !p.atHome());
++        CHECK(p.submitted==sent+1 && p.confirmed==done && p.front()==io.visible);
++        CHECK(io.reg(Flush)==3 && p.back()==io.target);
++    }
++    void blocked() {
++        uint32_t writes=io.writes,sent=p.submitted,done=p.confirmed;
++        CHECK(p.pending && !p.atHome() && p.poll(io)==Wait);
++        CHECK(!p.prepare(io) && !p.restore(io));
++        for(unsigned route:{ProbeB,WriteA,WriteB})CHECK(!p.publish(io,route,true));
++        CHECK(p.pending && io.phase==6 && io.writes==writes && p.submitted==sent && p.confirmed==done);
++    }
++    void complete() {
++        uint32_t wanted=p.back(),writes=io.writes;
++        io.latch();
++        CHECK(p.poll(io)==Ready && !p.pending && !p.fault && !p.drawing);
++        CHECK(p.front()==wanted && p.front()==io.visible && p.back()!=io.visible);
++        CHECK(p.atHome()==(wanted==A) && p.submitted==p.confirmed);
++        CHECK(io.phase==0 && io.writes==writes);
++    }
++    void showB() {start();submit(ProbeB);blocked();complete();}
++    void faulted(unsigned expected) {
++        uint32_t writes=io.writes;
++        CHECK(p.fault==expected && !p.atHome() && !p.active() && p.poll(io)==Invalid);
++        CHECK(!p.restore(io) && !p.prepare(io) && !p.publish(io,WriteA,true));
++        CHECK(p.fail(99)==Invalid && p.fault==expected && io.writes==writes);
++    }
++};
++
++void config() {
++    struct Change {unsigned offset,value;};
++    const Change bad[]={
++        {V0+source,B},{V1+source,B},{V0,shape-1},{V1+12,shape+1},{V0+8,1},{V1+8,0},
++        {V0+16,1},{V1+16,801},{V0+0x24,6399},{V1+0x170,1},{V0+0x30,0},
++        {V1+0x30,1},{V1+0x34,0},{V0+0x34,1},{V1+0x38,1},
++        {0x8000+0x14,A},{0x2e000+0x1c,B+Bytes-4},{V1+0x1c,1},
++        {Ctl+0xf4,0},{Ctl+0x50f4,1},{left,0},{right+8,0},{right+12,rows*width+1},
++        {left+12,2559*width},{left+12,4097*width},{right+12,(rows+1)*width},
++        {right+line,rows},{right+line,400+rows/32+1},{Flush,1}
++    };
++    for(auto c:bad) {
++        Rig r;
++        r.io.reg(c.offset)=c.value;
++        for(int j=0;j<4;++j) {
++            r.io.advance();
++            CHECK(!r.p.prepare(r.io) && !r.p.publish(r.io,ProbeB,true));
++            CHECK(!r.io.writes && !r.p.used && !r.p.fault);
++        }
++    }
++    Rig r;
++    auto& s=r.io;
++    s.powered=false;
++    CHECK(!r.p.prepare(s) && !s.writes);
++    s.powered=true;
++    s.torn=true;
++    CHECK(!r.p.prepare(s) && !r.p.primed);
++    s.torn=false;
++    s.reg(Intf)=1;
++    s.reg(Intf+8)=width<<16;
++    s.reg(Intf+12)=width*rows;
++    CHECK(!r.p.prepare(s) && !r.p.primed);
++    s.reg(Intf)=0;
++    s.reg(V1+16)=0;
++    CHECK(!r.p.prepare(s) && r.p.primed);
++    s.advance();
++    s.reg(V1+16)=800;
++    CHECK(!r.p.prepare(s) && !r.p.active());
++    s.advance();
++    CHECK(r.p.prepare(s)==ProbeB && !s.writes);
++    std::puts("PASS flip startup, topology, inactive hardware, unstable counters and conflicts");
++}
++void receipts() {
++    Rig r;
++    r.start();
++    r.io.edgeAtFlush=true;
++    r.submit(ProbeB);
++    r.blocked();
++    r.io.reg(Flush)=0;
++    r.blocked();  // Even an edge during the doorbell write is too early.
++    r.io.reg(left+frame)++;
++    r.io.us+=8333;
++    r.blocked();  // Only one interface advanced.
++    r.io.reg(right+frame)++;
++    r.io.reg(right+line)=800;
++    r.blocked();
++    r.io.reg(right+line)=400;
++    r.io.visible=B;
++    CHECK(r.p.poll(r.io)==Ready && r.p.front()==B);
++    CHECK(!r.p.publish(r.io,WriteA,true)); // No reservation.
++    CHECK(r.p.restore(r.io));
++    r.blocked();
++    r.complete();
++    CHECK(r.p.atHome() && !r.p.restore(r.io) && r.p.prepare(r.io)==WriteB);
++    r.submit(WriteB);
++    r.io.powered=false;
++    r.blocked();
++    r.io.powered=true;
++    for(int i=0;i<100;++i){r.io.advance();r.blocked();} // Busy flush never authorizes reuse.
++    r.complete();
++    CHECK(r.p.prepare(r.io)==WriteA && !r.p.restore(r.io) && !r.p.prepare(r.io));
++    r.submit(WriteA);
++    r.complete();
++
++    Rig t;
++    t.start();
++    t.io.reg(left+line)=rows;
++    t.submit(ProbeB);
++    CHECK(!t.p.anchored);
++    t.io.latch();
++    t.blocked();
++    t.io.reg(left+line)=400;
++    t.blocked(); // First clean sample re-anchors; only a later edge counts.
++    CHECK(t.p.anchored);
++    t.blocked();
++    t.io.advance();
++    CHECK(t.p.poll(t.io)==Ready && t.p.front()==B);
++    std::puts("PASS flip register ordering, dual-interface receipts, delayed flush and restore");
++}
++void faults() {
++    {
++        Rig r; r.start();
++        CHECK(!r.p.publish(r.io,ProbeB,false) && r.p.retired && r.p.atHome());
++        CHECK(!r.p.active() && !r.p.prepare(r.io) && !r.io.writes);
++    }
++    {
++        Rig r; r.showB();
++        r.io.reg(V1+source)=A;
++        CHECK(!r.p.prepare(r.io));
++        r.faulted(1);
++    }
++    {
++        Rig r; r.showB();
++        r.io.reg(V0+0x38)=r.io.reg(V1+0x38)=1;
++        CHECK(!r.p.prepare(r.io));
++        r.faulted(2);
++    }
++    {
++        Rig r; r.showB();
++        CHECK(r.p.prepare(r.io)==WriteA && !r.p.publish(r.io,WriteA,false));
++        r.faulted(3); // Possibly partial A. Do not restore it.
++        CHECK(r.io.visible==B && r.io.writes==3);
++    }
++    for(unsigned cause=0;cause<3;++cause) {
++        Rig r; r.start();
++        if(cause==0)r.io.reg(Flush)=1;
++        if(cause==1)r.io.powered=false;
++        if(cause==2)r.io.reg(V0+0x24)=3200;
++        CHECK(!r.p.publish(r.io,ProbeB,true) && !r.io.writes);
++        r.faulted(4);
++    }
++    for(unsigned cause=0;cause<3;++cause) {
++        Rig r; r.start(); r.submit(ProbeB);
++        r.io.latch();
++        if(cause==0)r.io.reg(V1+source)=A;
++        if(cause==1)r.io.busyAtCheck=true;
++        if(cause==2)r.io.reg(Ctl+0xf4)=1;
++        CHECK(r.p.poll(r.io)==Invalid && !r.p.confirmed);
++        r.faulted(5);
++    }
++    std::puts("PASS flip GPU rejection, incomplete A, changed pipes, concurrent flush and sticky faults");
++}
++void wrap() {
++    const Stamp prev{{UINT32_MAX,31},12000};
++    const Stamp after{{0,32},20333};
++    CHECK(after.passed(prev));
++    const Stamp backward{{0,32},11000},jump{{50,82},20333},idle{{0,32},1012000};
++    CHECK(!backward.passed(prev) && !jump.passed(prev) && !idle.passed(prev));
++    Rig r;
++    r.io.reg(left+frame)=UINT32_MAX;
++    r.io.reg(right+frame)=UINT32_MAX-1;
++    r.start();
++    r.submit(ProbeB);
++    r.complete();
++    CHECK(r.io.reg(right+frame)==0);
++    r.p.submitted=r.p.confirmed=UINT32_MAX;
++    CHECK(r.p.prepare(r.io)==WriteA);
++    r.submit(WriteA);
++    r.complete();
++    CHECK(!r.p.submitted && !r.p.confirmed && r.p.probed);
++    CHECK(r.p.prepare(r.io)==WriteB);
++    r.submit(WriteB);
++    r.complete();
++    CHECK(r.p.confirmed==1 && r.p.front()==B);
++    std::puts("PASS flip independent frame and submission counter rollover");
++}
++void motion() {
++    Rig r;
++    r.start();
++    // Simulate a saturated producer, irregular progress and varying scanline.
++    // Each page has a distinct synthetic content generation. No visible page
++    // may be touched and no late completion may release the pending writer.
++    constexpr unsigned count=200000;
++    std::array<unsigned,2> content{};
++    uint32_t random=7;
++    for(unsigned seq=1;seq<=count;++seq) {
++        random=random*1664525u+1013904223u;
++        auto& p=r.p; auto& io=r.io;
++        CHECK(content[io.visible==B]==seq-1);
++        auto route=seq==1?p.drawing:p.prepare(io);
++        CHECK(route==(seq==1?ProbeB:(seq&1)?WriteB:WriteA));
++        CHECK(!p.prepare(io) && !p.restore(io) && !p.atHome() && p.poll(io)==Wait);
++        CHECK(!p.publish(io,route==WriteA?WriteB:WriteA,true));
++        CHECK(p.back()!=io.visible && p.front()==io.visible);
++        content[p.back()==B]=seq;
++        io.reg(left+line)=io.reg(right+line)=random%rows;
++        io.edgeAtFlush=(random&31)==0;
++        r.submit(route);
++        r.blocked();
++        if(random&1){io.advance(1+(random>>28));r.blocked();}
++        if(random&2){io.reg(Flush)=0;if(!(random&1))r.blocked();}
++        CHECK(content[io.visible==B]==seq-1);
++        r.complete();
++        CHECK(content[io.visible==B]==seq && p.confirmed==seq);
++    }
++    CHECK(r.io.writes==3*count && r.p.atHome());
++    std::printf("PASS flip %u simulated alternating frames, %u ordered register writes\n",count,r.io.writes);
++}
++} // namespace
++int main() {
++    config();
++    receipts();
++    faults();
++    wrap();
++    motion();
++    return 0;
++}
++
+diff --git a/patches/boe-graphics/present/output/motion/rc5/test-host.py b/patches/boe-graphics/present/output/motion/rc5/test-host.py
+new file mode 100644
+index 0000000..b87d2af
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/test-host.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: display loop host fixtures. Run only local binaries on simulated MMIO.
++from pathlib import Path
++from tempfile import TemporaryDirectory
++import subprocess as sp, os
++a=Path(__file__).resolve().parent
++import sys
++g=Path(sys.argv[1]).resolve(strict=True)
++worker=Path(sys.argv[2]).resolve(strict=True)
++assert __debug__
++p=(g/'NativeGOPPresenter.cpp').read_text()
++b=(g/'BoeScan.inc').read_text()
++for key in ('BoeFlip.h','BoeScan.inc'):
++    assert (g/key).read_bytes()==(a/key).read_bytes()
++b=b.replace('#include <kern/thread.h>','').replace('__asm__ volatile("dsb sy" ::: "memory");','__atomic_thread_fence(__ATOMIC_SEQ_CST);')
++assert b.count('__atomic_thread_fence')==1
++r=p[p.index('    unsigned route=!eligible'):p.index('    const bool stagedResult=')]
++f=p[p.index('    auto *p=__atomic_load_n(&boeService'):p.index('\n}\nextern "C" uint64_t native_legacy_boe_phase')]
++assert 'pair.prepare' in r and 'pair.publish' in f
++s=(a/'test-scan.cpp').read_text().replace('// INSERT BOESCAN',b).replace('// INSERT ROUTE',r).replace('// INSERT FRAME',f)
++with TemporaryDirectory(prefix='rc5-test-') as d:
++    tmp=Path(d)
++    (tmp/'integration.cpp').write_text(s)
++    for name,path in [('worker',a/'test-worker.cpp'),('flip',a/'test-flip.cpp'),('scan',tmp/'integration.cpp')]:
++        bin=tmp/name
++        sp.run(['clang++','-std=c++17','-O1','-Werror','-Wall','-Wextra','-fno-omit-frame-pointer','-no-pie',
++                '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',str(a),'-I',str(worker),str(path),'-o',str(bin)],check=True)
++        out=sp.run([bin],env=dict(os.environ,ASAN_OPTIONS='detect_leaks=1:abort_on_error=1'),check=True,stdout=sp.PIPE,timeout=90)
++        assert b'PASS ' in out.stdout
++        text=out.stdout.decode()+'PASS C++17 ASan + UBSan\n'
++        print(text,end='',flush=True)
+diff --git a/patches/boe-graphics/present/output/motion/rc5/test-scan.cpp b/patches/boe-graphics/present/output/motion/rc5/test-scan.cpp
+new file mode 100644
+index 0000000..3ef2eb4
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/test-scan.cpp
+@@ -0,0 +1,168 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: host test for the private RC5 BOE presenter and worker.
++// test-host.py injects unmodified gate, route and frame fragments from the compiled sources.
++#define main testPair
++#include "test-flip.cpp"
++#undef main
++#include "BoeOrder.h"
++#include "BoeFlipRoute.h"
++#include <cstring>
++using namespace boe_flip;
++static Sim hw;
++extern "C" {
++volatile uint32_t native_legacy_splash;
++uint32_t tb321fu_wdt_ending;
++bool tb321fu_bl_screen_off() {return !hw.powered;}
++}
++static unsigned pages=2,badMap=0,limit=1,ticks=0;
++static bool competitor=false,startThread=true;
++bool PE_parse_boot_argn(const char* key,unsigned *out,int n) {
++    CHECK(n==4);
++    if(!strcmp(key,"boe-flip"))*out=pages;
++    else if(!strcmp(key,"fb-half-rate"))*out=60;
++    else if(!strcmp(key,"fb-half"))*out=2;
++    else if(!strcmp(key,"vsync"))*out=120;
++    else return competitor;
++    return true;
++}
++using wait_result_t=int;
++using thread_t=void*;
++using IOByteCount=uint64_t;
++enum {kIOMemoryMapperNone=0,kIOMapAnywhere=1,kIOMapInhibitCache=2,KERN_SUCCESS=0};
++static unsigned boeAddress=A,report=0;
++static constexpr uint64_t boeSize=Bytes;
++static void boeLine(unsigned n,unsigned a,unsigned b,unsigned=0,unsigned=0,unsigned=0) {
++    if(n==14)report=a?99:b;
++}
++int kernel_thread_start(void(*)(void*,int),void*,thread_t* t) {*t=t;return !startThread;}
++void thread_deallocate(thread_t) {}
++void thread_terminate(thread_t) {}
++thread_t current_thread() {return nullptr;}
++uint64_t mach_absolute_time() {return hw.now()*1000;}
++void absolutetime_to_nanoseconds(uint64_t t,uint64_t *out) {*out=t;}
++struct IOMemoryMap {
++    unsigned addr,size;
++    auto getPhysicalAddress(){return addr+badMap;}
++    auto getLength(){return size;}
++    uintptr_t getVirtualAddress(){return reinterpret_cast<uintptr_t>(hw.bank.data());}
++};
++struct IODeviceMemory : IOMemoryMap {
++    static IODeviceMemory* withRange(unsigned a,unsigned n){
++        CHECK((a==Base && n==0x38000) || (a==B && n==Bytes));
++        static IODeviceMemory dev[2];
++        auto& mem=dev[a==B];mem.addr=a;mem.size=n;return &mem;
++    }
++    auto getPhysicalSegment(int,IOByteCount* n,int){*n=size;return addr;}
++    IOMemoryMap *map(int opt){CHECK(opt==3);return this;}
++};
++#define OSSafeReleaseNULL(p) (p=nullptr)
++void edge() {
++    CHECK(hw.reg(Flush)==3 && hw.reg(V0+20)==hw.reg(V1+20));
++    CHECK(hw.reg(V0+20)!=hw.visible);
++    hw.reg(Flush)=0;hw.visible=hw.reg(V0+20);hw.advance();
++}
++void IOSleep(unsigned ms) {
++    hw.us+=ms*1000;
++    if(limit && hw.reg(Flush) && ++ticks>=limit){edge();ticks=0;}
++}
++// INSERT BOESCAN
++struct Convert {
++    unsigned output=32,last=0,n=0;
++    bool allow=true,resetAfter=false;
++    bool run(unsigned,unsigned pitch,unsigned w,unsigned h,unsigned dst,bool) {
++        CHECK(pitch==w && ((w==1280 && h==2048)||(w==1600 && h==2560)));
++        CHECK(dst==output || ((dst==A || dst==B) && hw.visible!=dst && !hw.reg(Flush)));
++        if(resetAfter)tb321fu_wdt_ending=1;
++        last=dst;++n;return allow;
++    }
++    bool directRun(unsigned,unsigned,unsigned,unsigned,unsigned dst,bool) {
++        CHECK(hw.visible==A && !hw.reg(Flush) && dst==A);
++        last=dst;++n;return allow;
++    }
++};
++static int gate;
++void IOLockUnlock(int){}
++struct P {
++    bool pairReady=true,eligible=true,proved=true,pilot=false;
++    Convert worker;
++    bool convert(int,unsigned,unsigned w,unsigned h,int,unsigned,int) {
++        // INSERT ROUTE
++        return !boe_page::draw(worker,16u,w,w,h,unsigned(A),unsigned(B),route,true);
++    }
++};
++static P service;
++static P* boeService=&service;
++bool sendFrame(unsigned w=1600,unsigned h=2560) {
++    const int m=0,pitch=0,scan=0,row=0,table=0;
++    // INSERT FRAME
++}
++static void reset() {
++    hw=Sim{};boePages=BoeScan{};service=P{};
++    badMap=native_legacy_splash=tb321fu_wdt_ending=report=ticks=0;
++    boeAddress=A;pages=2;competitor=false;startThread=true;limit=1;
++}
++static void admit() {
++    reset();boePages.init();
++    CHECK(report==99 && boePages.enabled());
++    CHECK(sendFrame() && !boe_flip_live() && !hw.reg(Flush));
++    hw.advance();
++    CHECK(sendFrame(1280,2048) && service.worker.n==3 && service.worker.last==B);
++    CHECK(boe_flip_live() && hw.reg(Flush)==3 && hw.visible==A);
++}
++int main() {
++    for(int t=0;t<10;++t) {
++        reset();
++        switch(t) {
++            case 0:pages=0;break;
++            case 1:pages=3;break;
++            case 2:competitor=true;break;
++            case 3:native_legacy_splash=B;break;
++            case 4:hw.reg(V0+20)=B;break;
++            case 5:boeAddress=B;break;
++            case 6:badMap=1;break;
++            case 7:startThread=false;break;
++            case 8:tb321fu_wdt_ending=1;break;
++            case 9:hw.reg(0x28000+20)=A+128;break;
++        }
++        boePages.init();CHECK(!boePages.enabled() && !hw.reg(Flush));
++    }
++    puts("PASS gate: absent flag, competing boot, splash, foreign pipe, wrong memory and reset");
++    admit();
++    CHECK(boe_flip_home(false)==0 && !boePages.waited);
++    edge();CHECK(!boe_flip_home(false) && hw.reg(Flush)==3 && hw.visible==B);
++    edge();CHECK(boe_flip_home(false)==1 && !boe_flip_live());
++    CHECK(sendFrame() && service.worker.last==A && !hw.reg(Flush));
++    admit();CHECK(boe_flip_quiet() && hw.visible==A && !hw.reg(Flush));
++    CHECK(!sendFrame() && boe_flip_home(true)<0);
++    admit();service.pairReady=false;
++    CHECK(!sendFrame() && hw.visible==B && service.worker.n==3);
++    CHECK(boe_flip_home(true)==1 && hw.visible==A);
++    puts("PASS async work-loop restore, blocking reset, ownership loss and no writes to live page");
++    admit();limit=0;
++    CHECK(!sendFrame() && boePages.pair.fault==6 && boePages.waited==32);
++    CHECK(!boePages.pair.confirmed && boePages.pair.pending);
++    edge();CHECK(!sendFrame() && boe_flip_home(true)<0 && service.worker.n==3);
++    admit();hw.powered=false;
++    CHECK(!sendFrame() && boe_flip_home(true)<0 && !boePages.pair.fault && !boePages.waited);
++    hw.powered=true;edge();
++    CHECK(sendFrame() && service.worker.last==A);
++    admit();edge();service.worker.allow=false;
++    CHECK(!sendFrame() && hw.visible==B && !hw.reg(Flush) && boe_flip_home(true)<0);
++    admit();edge();service.worker.resetAfter=true;
++    CHECK(sendFrame() && boe_flip_quiet() && hw.visible==A);
++    admit();edge();CHECK(sendFrame());edge();service.worker.allow=false;
++    CHECK(!sendFrame() && boe_flip_home(true)==1 && hw.visible==A && !hw.reg(Flush));
++    admit();edge();hw.reg(V1+0x24)|=1u<<16;
++    CHECK(!sendFrame() && boePages.pair.fault==5 && !hw.reg(Flush));
++    puts("PASS stalled flush, late edge, wake, failed A write and secondary stride change");
++    admit();
++    for(unsigned i=0;i<4096;++i) {
++        edge();
++        const auto n=service.worker.n;
++        CHECK(sendFrame(i%2?1280:1600,i%2?2048:2560) && service.worker.n==n+1);
++        CHECK(hw.visible!=service.worker.last && hw.reg(Flush)==3);
++    }
++    CHECK(boePages.pair.submitted==4097 && boePages.pair.confirmed==4096 && !boePages.waited);
++    CHECK(boe_flip_quiet() && hw.visible==A);
++    puts("PASS 4096 pipelined mixed-scale frames with prior receipt ready, no worker sleeps in that model");
++}
+diff --git a/patches/boe-graphics/present/output/motion/rc5/test-worker.cpp b/patches/boe-graphics/present/output/motion/rc5/test-worker.cpp
+new file mode 100644
+index 0000000..102f540
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/rc5/test-worker.cpp
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: MIT
++// Source: local TB321FU BOE worker route and band headers, 0025 RC5.
++// Host-only test. The mock records calls, not GPU completions or DPU latches.
++// g++ -std=c++17 -O1 -Wall -Wextra -Wpedantic -Werror -fsanitize=undefined
++//     -fno-sanitize-recover=undefined test-worker.cpp -o test-worker
++#include "BoeOrder.h"
++#include "BoeFlipRoute.h"
++#include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++using namespace boe_page;
++[[noreturn]] void fail(const char *expr,int line) {
++    std::fprintf(stderr,"FAIL worker line %d (%s)\n",line,expr);
++    std::exit(1);
++}
++#define CHECK(expr) do { if(!(expr))fail(#expr,__LINE__); } while(false)
++static_assert(MemoryB==2 && AProof==1 && Direct==2 && BProof==3 && PageA==4 && PageB==5);
++constexpr uint64_t frame=1600ull*2560*4;
++constexpr uint64_t alignment=16384;
++
++void checkMode() {
++    const std::array<std::string,4> keys={"boe-flip=2","vsync=120","fb-half-rate=60","fb-half=2"};
++    const std::string base=keys[0]+" "+keys[1]+" "+keys[2]+" "+keys[3];
++    auto enabled=[](const std::string& s){return wantsPair(s.c_str(),s.size()+1);};
++    CHECK(enabled(base));
++    std::array<unsigned,4> order={0,1,2,3};
++    unsigned permutations=0;
++    do {
++        std::string s=" \tdebug=0 ";
++        for(auto i:order)s+=keys[i]+"\t ";
++        CHECK(enabled(s));
++        ++permutations;
++    } while(std::next_permutation(order.begin(),order.end()));
++    CHECK(permutations==24);
++    for(const auto &key:keys) {
++        auto pos=base.find(key);
++        CHECK(!enabled(std::string(base).erase(pos,key.size())));
++        CHECK(!enabled(std::string(base).insert(pos,"x")));
++        CHECK(!enabled(std::string(base).insert(pos+key.size(),"0")));
++        CHECK(!enabled(std::string(base).replace(pos+key.size()-1,1,"9")));
++        CHECK(!enabled(base+" "+key));
++    }
++    for(const char *extra:{"vc-text=0","vc-text=1","vc-text=","fb-boe-sync=0","data-reset=1",
++                           "dpu-scanout=0","dpu-scanout=2","vsync=60","fb-half=0","fb-half-rate=30",
++                           "boe-flip=1","boe-flip=02","boe-flip=2x"}) {
++        CHECK(!enabled(base+" "+extra));
++        CHECK(!enabled(extra+std::string("\t")+base));
++    }
++    CHECK(!wantsPair(nullptr,1));
++    CHECK(!wantsPair(base.c_str(),0));
++    CHECK(!wantsPair(base.c_str(),base.size()));
++    CHECK(!enabled(""));
++    CHECK(!enabled(base+std::string("\0 ",2)));
++    CHECK(!enabled(std::string(base).insert(9,1,'\0')));
++    CHECK(enabled(base+std::string(4095-base.size(),' ')));
++    CHECK(!enabled(base+std::string(4096-base.size(),' ')));
++    // Non-paired ordered mode must remain usable on the reviewed daily profile.
++    const char legacy[]="vsync=120 fb-half-rate=60 fb-half=2";
++    CHECK(boe_order::profile(legacy,sizeof legacy));
++    CHECK(!wantsPair(legacy,sizeof legacy));
++    std::puts("PASS worker opt-in, 24 token orders, conflicts and length boundaries");
++}
++
++void checkMappings() {
++    constexpr uint64_t a=0xd5100000,b=0xd6100000;
++    CHECK(distinct(a,b,frame) && distinct(b,a,frame));
++    CHECK(distinct(a,a+frame,frame) && distinct(a+frame,a,frame));
++    CHECK(!distinct(a,b,0) && !distinct(a,b,frame-alignment) && !distinct(a,b,frame+alignment));
++    for(uint64_t k=0;k<frame;k+=alignment) {
++        CHECK(!distinct(a,a+k,frame));
++        CHECK(!distinct(a+k,a,frame));
++    }
++    for(uint64_t bad:std::array<uint64_t,5>{0,b+1,b+alignment-1,UINT64_MAX-frame+1,UINT64_MAX}) {
++        CHECK(!distinct(a,bad,frame) && !distinct(bad,a,frame));
++    }
++    CHECK(distinct(a,UINT64_MAX-frame+1-alignment,frame));
++    std::puts("PASS worker page extents, alignment, overlap and address overflow");
++}
++
++struct Buffer {};
++Buffer src,scratch,a,b;
++struct Mock {
++    Buffer *output=&scratch;
++    unsigned expectedPitch=1600,width=1600,height=2560;
++    bool integer=false;
++    char reject=0;
++    std::string calls;
++    unsigned full=0;
++
++    void inputs(Buffer *from,unsigned pitch,unsigned w,unsigned h,bool fast) const {
++        CHECK(from==&src && pitch==expectedPitch && w==width && h==height && fast==integer);
++    }
++    bool run(Buffer *from,unsigned pitch,unsigned w,unsigned h,Buffer *to,bool fast,bool split=false) {
++        inputs(from,pitch,w,h,fast);
++        CHECK(!split && (to==output || to==&a || to==&b));
++        calls+=to==output?'S':to==&a?'A':'B';
++        boe_order::Band slice{};
++        CHECK(boe_order::slice(pitch,w,h,false,0,slice));
++        CHECK(!slice.input && !slice.output && slice.rows==h && slice.outRows*6400ull==frame);
++        CHECK(!boe_order::slice(pitch,w,h,false,1,slice));
++        ++full;
++        return reject!=calls.back();
++    }
++    bool directRun(Buffer *from,unsigned pitch,unsigned w,unsigned h,Buffer *to,bool fast) {
++        inputs(from,pitch,w,h,fast);
++        CHECK(to==&a);
++        calls+='D'; // Legacy A only. May split and must never run for a back page.
++        return reject!='D';
++    }
++    int render(unsigned route,Buffer *from=&src,Buffer *first=&a,Buffer *second=&b) {
++        calls.clear();
++        full=0;
++        return draw(*this,from,expectedPitch,width,height,first,second,route,integer);
++    }
++};
++
++void checkRoutes() {
++    // S is the scratch reference, D legacy direct output, A/B full-page commands.
++    const std::array<std::string,6> expected={"S","SD","D","SB","A","B"};
++    for(bool fast:{false,true})for(bool scaled:{false,true})for(unsigned pad:{0u,1u,16u}) {
++        Mock m;
++        m.integer=fast;
++        m.width=scaled?1280:1600;
++        m.height=scaled?2048:2560;
++        m.expectedPitch=m.width+pad;
++        for(unsigned route=0;route<=PageB;++route) {
++            CHECK(m.render(route)==0 && m.calls==expected[route]);
++            if(route==PageA || route==PageB)CHECK(m.full==1);
++            if(route==BProof)CHECK(m.full==2);
++            for(char bad:expected[route]) {
++                m.reject=bad;
++                int rc=bad=='S'?25:bad=='D'?27:28;
++                CHECK(m.render(route)==rc);
++                CHECK(m.calls==expected[route].substr(0,expected[route].find(bad)+1));
++            }
++            m.reject=0;
++        }
++        for(unsigned i=0;i<128;++i) {
++            unsigned route=(i&1)?PageB:PageA;
++            CHECK(m.render(route)==0 && m.calls==expected[route] && m.full==1);
++        }
++    }
++    Mock m;
++    CHECK(m.render(0,&src,nullptr,nullptr)==0 && m.calls=="S");
++    CHECK(m.render(Direct,&src,&a,nullptr)==0 && m.calls=="D");
++    for(unsigned route=0;route<=PageB;++route) {
++        CHECK(m.render(route,nullptr)==23 && m.calls.empty());
++        if(route) {
++            CHECK(m.render(route,&src,nullptr,&b)==23 && m.calls.empty());
++            CHECK(m.render(route,&a,&a,&b)==23 && m.calls.empty());
++            CHECK(m.render(route,&src,&scratch,&b)==23 && m.calls.empty());
++        }
++        if(route>=BProof) {
++            CHECK(m.render(route,&b,&a,&b)==23 && m.calls.empty());
++            CHECK(m.render(route,&src,&a,&scratch)==23 && m.calls.empty());
++            CHECK(m.render(route,&src,&a,nullptr)==23 && m.calls.empty());
++            CHECK(m.render(route,&src,&a,&a)==23 && m.calls.empty());
++        }
++    }
++    for(unsigned route:{6u,255u,256u,UINT32_MAX})CHECK(m.render(route)==23 && m.calls.empty());
++    std::puts("PASS worker routes, full-frame geometry, 1536 alternating page commands and failures");
++}
++} // namespace
++
++int main() {
++    checkMappings();
++    checkRoutes();
++    checkMode();
++    return 0;
++}
+diff --git a/tests/display/check-boe-scale.py b/tests/display/check-boe-scale.py
+new file mode 100644
+index 0000000..77087fe
+--- /dev/null
++++ b/tests/display/check-boe-scale.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: GopFramebuffer, TB321FU Pointer.cpp and the 0019 typed swap counters.
++# Host test only. No contact positions, devices or system settings are read.
++import hashlib,json,subprocess as sp,sys,tempfile
++from pathlib import Path
++assert __debug__
++src,pointer=map(Path,sys.argv[1:])
++display=(src/'NativeLegacyDisplay.cpp').read_text()
++p=pointer.read_text()
++def cut(s,a,b):
++    assert s.count(a)==1,a
++    i=s.index(a)
++    return s[i:s.index(b,i)]
++rect=cut(display,'reason=3;bool rectangles=true;', 'bool options=true;')
++touch=cut(p,'static int inPicture(', 'static bool screenPost(')
++accepted=cut(display,'native_legacy_shown=uint64_t(width)<<16|height;', 'static uint64_t prevTarget')
++assert display.count('boe_source(width,height,from,to,')==2
++assert 'if((!frame.expand || boe_fast_scale(frame.width,frame.height))' in display
++assert 'if(expand){width=from[2];height=from[3];}' in display
++assert 'if(scalar)' in display and 'halfValid=false;lastTiled=false;shadowValid=false;' in display
++assert 'if(!boe_safe_scale(' in display and 'if(expand && !scalar)' in display
++assert 'if(offset==kRequestRect1 && (whole || inset))' in rect
++assert 'inPicture(fingers[i].x' in p and 'inPicture(fingers[i].y' in p
++text=r'''
++#include "NativeLegacyRequest.h"
++#include <cstdio>
++#include <cassert>
++#include <cstring>
++#include <vector>
++#include <cstdlib>
++#include <algorithm>
++@TOUCH@
++static uint64_t native_legacy_shown=0,native_legacy_picture=0;
++static constexpr uint32_t half=0x52476841;
++static const uint32_t full[4]={0,0,1600,2560},turned[4]={36,103,1528,2443};
++bool request(uint32_t w,uint32_t h,const uint32_t *target,uint64_t pitch,
++             uint32_t format=half,uint32_t planes=0,uint32_t dx=0){
++    constexpr unsigned kRequestRect0=0,kRequestRect1=16;
++    unsigned reason=0,width=1600,height=2560;
++    int surface=0;
++    unsigned char bytes[32];
++    const uint32_t source[4]={dx,0,w,h};
++    memcpy(bytes,source,16);memcpy(bytes+16,target,16);
++    auto native_legacy_surface_width=[&](int){return w;};
++    auto native_legacy_surface_height=[&](int){return h;};
++    auto native_legacy_surface_stride=[&](int){return pitch;};
++    auto native_legacy_surface_format=[&](int){return format;};
++    auto native_legacy_surface_planes=[&](int){return planes;};
++    @RECT@
++    if(!rectangles)return false;
++    @ACCEPT@
++    assert(expand==(w!=1600 || h!=2560));
++    return true;
++}
++void axis(int last,unsigned whole,unsigned delta,unsigned extent,unsigned origin,unsigned length){
++    assert(origin==0 && length==whole);
++    int prev=-1;
++    for(int finger=0;finger<=last;finger++){
++        const int v=inPicture(finger,last,delta,extent,whole,origin,length);
++        assert(v>=prev && v>=0 && v<=last);prev=v;
++        const int64_t a=int64_t(v)*whole-int64_t(delta)*last;
++        assert(std::abs(a-int64_t(finger)*extent)<=int64_t(extent));
++        if(extent==whole)assert(v==finger);
++    }
++}
++void checktouch(const uint32_t *t) {
++    uint64_t p=native_legacy_picture,s=native_legacy_shown;
++    assert((p>>48)==t[0] && ((p>>32)&65535)==t[1] && ((p>>16)&65535)==t[2] && (p&65535)==t[3]);
++    axis(16000,1600,p>>48,(p>>16)&65535,s>>48,(s>>16)&65535);
++    axis(25600,2560,(p>>32)&65535,p&65535,(s>>32)&65535,s&65535);
++    // 90 degrees, inverse of the system's normalized rotation. Corners, middle and intermediate lines.
++    for(int x:{0,1,6400,12800,19200,25599,25600})for(int y:{0,1,4000,8000,12000,15999,16000}){
++        int fx=y,fy=25600-x;
++        const int u=inPicture(fx,16000,t[0],t[2],1600,0,1600);
++        const int v=inPicture(fy,25600,t[1],t[3],2560,0,2560);
++        const double backY=(u*1600.-16000.*t[0])/t[2];
++        const double backX=25600.-(v*2560.-25600.*t[1])/t[3];
++        assert(std::abs(backX-x)<=1. && std::abs(backY-y)<=1.);
++    }
++}
++void safe(unsigned w,unsigned h) {
++    assert(request(w,h,turned,w*8+64));checktouch(turned);
++    assert(!boe_fast_scale(w,h));
++    const unsigned pitch=w+8,row=1616;
++    std::vector<uint64_t> s(pitch*h,0x1234);
++    std::vector<uint32_t> d(row*2560,0xdeadbeef);
++    static uint8_t table[32768];
++    for(unsigned i=0;i<32768;i++)table[i]=i%239;
++    for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++)
++        s[y*pitch+x]=x|(uint64_t(y)<<16)|(uint64_t(x^y)<<32);
++    const size_t a=s.size()*8,b=d.size()*4;
++    auto render=[&](size_t sb,size_t db,size_t stride){
++        return boe_safe_scale(d.data(),db,row*4,s.data(),sb,stride,w,h,table);
++    };
++    assert(!render(a-1,b,pitch*8)&&!render(a,b-1,pitch*8)&&!render(a,b,UINT64_MAX));
++    assert(!render(a,b,w*8-8)&&!render(a,b,pitch*8+1));
++    for(auto pixel:d)assert(pixel==0xdeadbeef);
++    assert(render(a,b,pitch*8));
++    for(unsigned y=0;y<2560;y++)for(unsigned x=0;x<row;x++){
++        if(x>=1600){assert(d[y*row+x]==0xdeadbeef);continue;}
++        unsigned ix=(x+.5)*w/1600.,iy=(y+.5)*h/2560.;
++        uint32_t color=0xff000000u|(uint32_t(table[ix])<<16)|(uint32_t(table[iy])<<8)|table[ix^iy];
++        assert(d[y*row+x]==color);
++    }
++}
++int main(){
++    for(int pass=0;pass<100;pass++){
++        for(const auto t:{full,turned}){
++            assert(request(1600,2560,t,12800));checktouch(t);
++            assert(request(1280,2048,t,10240));checktouch(t);
++            assert(request(1280,2048,t,10496));checktouch(t);
++            assert(boe_fast_scale(1280,2048));
++        }
++    }
++    auto before=native_legacy_picture;
++    for(auto bad:std::vector<std::vector<uint32_t>>{{36,103,1565,2443},{36,103,1528,2458},{0,0,1,1},
++             {0,0,UINT32_MAX,2560},{UINT32_MAX,0,1,1},{0,129,1600,2304},{81,0,1500,2500},{0,0,0,0}})
++        assert(!request(1280,2048,bad.data(),10240));
++    assert(!request(1280,2048,turned,10240,half,1));
++    assert(!request(1280,2048,turned,10240,half,0,1));
++    assert(!request(1280,2048,turned,10240,0x42475241));
++    assert(!request(1280,2048,turned,10232)&&!request(1280,2048,turned,10241));
++    assert(!request(1280,2048,turned,UINT64_MAX-7));
++    assert(!request(1440,1440,turned,11520)&&!request(0,0,turned,8));
++    assert(!request(8000,12800,turned,64000)&&before==native_legacy_picture);
++    for(auto shape:std::vector<std::pair<unsigned,unsigned>>{{800,1280},{1024,1638},{1200,1920},{1440,2304},{1920,3072},{2240,3584}})safe(shape.first,shape.second);
++    assert(request(1280,2048,turned,10240));checktouch(turned);
++    assert(request(1600,2560,full,12800));checktouch(full);
++    printf("PASS 600 mode samples, touch axes, landscape grid, rejects, padded conversion and fallback return\n");
++}'''
++text=text.replace('@RECT@',rect).replace('@TOUCH@',touch).replace('@ACCEPT@',accepted)
++with tempfile.TemporaryDirectory() as d:
++    d=Path(d)
++    (d/'case.cpp').write_text(text)
++    sp.run(['clang++','-std=c++20','-O2','-I',src,'-fsanitize=address,undefined','-fno-sanitize-recover=all',d/'case.cpp','-o',d/'cases'],check=True)
++    out=sp.check_output([d/'cases'],text=True)
++def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
++print(json.dumps(dict(result='PASS',hardware_tested=False,host=out.strip(),source={f.name:sha(f) for f in [src/'NativeLegacyDisplay.cpp',src/'NativeLegacyRequest.h',pointer]},recorded_source=[1280,2048],recorded_viewport=[36,103,1528,2443],mode_samples=600,landscape_grid=49,axis_samples=41602,fallback_modes=6,fallback_pixels_checked=6*1600*2560,nominal_stride_and_padded=True),indent=2))

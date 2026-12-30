@@ -32,7 +32,7 @@ def exports(doc, kinds):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('workspace',type=Path,help='base output from prepare.py')
-    p.add_argument('profile',choices=['motion','direct'])
+    p.add_argument('profile',choices=['motion','direct','rc5'])
     p.add_argument('output',type=Path,help='fresh private directory')
     p.add_argument('--sdk',type=Path,required=True,help='macOS SDK, tested header version 11.3')
     p.add_argument('--system-tbd',type=Path,required=True,help='Zig lib/libc/darwin/libSystem.tbd')
@@ -45,6 +45,8 @@ def main():
     if out.resolve().is_relative_to(HERE):
         raise SystemExit('Keep build output outside the public repository')
     src=ws/'device/patches/boe-graphics/present/output'/('daily' if a.profile=='direct' else 'motion')/'boe-present.mm'
+    if a.profile == 'rc5':
+        src=ws/'worker-rc5/boe-present.mm'
     libs=['objc','Foundation','IOKit','Metal','CoreFoundation']
     system=tapi(a.system_tbd)
     mainlib=system[0]['install-name']

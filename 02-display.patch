@@ -2349,6 +2349,96 @@ index 0000000..99a2fa5
 +        return rc;
 +    }
 +}
+diff --git a/patches/boe-graphics/present/output/motion/0019-boe-shadow.patch b/patches/boe-graphics/present/output/motion/0019-boe-shadow.patch
+new file mode 100644
+index 0000000..3dd2c05
+--- /dev/null
++++ b/patches/boe-graphics/present/output/motion/0019-boe-shadow.patch
+@@ -0,0 +1,84 @@
++SPDX-License-Identifier: BSD-2-Clause-Patent
++Source: TB321FU BOE 0018, NativeGOPPresenter.cpp. Local change 2026-12-29.
++
++--- a/NativeGOPPresenter.cpp
+++++ b/NativeGOPPresenter.cpp
++@@ -56,7 +56,7 @@
++     bool targetGranted=false,targetReady=false,blocked=false,proved=false;
++     unsigned sinceShadow=0;
++     uint32_t shadowEpoch=0;
++-    uint64_t shadowTransfers=0, shadowAddress=0;
+++    uint64_t shadowTransfers=0, shadowAddress=0, shadowPhysical=0;
++     uint64_t posted=0, validUs=0, blitUs=0;
++     // The compositor swaps the same few surfaces. Each one's mapping into the client stays here under an id (NGPSwap reserved), so the client
++     // keeps its GPU import of those pages and neither side maps 12000 scattered pages again per frame (untagged-203fd45bf: a half-float
++@@ -204,10 +204,15 @@
++     }
++     uint64_t began=mach_absolute_time(),deadline=0;
++     // 0 = RAM; 1 = compare BOTH targets on a real transition; 2 = direct, no staging writes.
++-    const auto eligible=targetReady && !blocked && boeAddress && scan->getPhysicalAddress()==boeAddress &&
+++    const uint64_t physical=scan->getPhysicalAddress();
+++    void *retired=nullptr;
+++    const auto eligible=targetReady && !blocked && boeAddress && physical==boeAddress &&
++              scan->getLength()==boeSize && !(scan->getVirtualAddress()&3);
++     const uint32_t before=__atomic_load_n(&native_legacy_transfer_calls,__ATOMIC_RELAXED);
++-    const bool pilot=staged>=2 && boeShadow &&
+++    // A replacement mapping may reuse a virtual address. Do not compare
+++    // with a different framebuffer or carry a proof across loss of the target.
+++    if(!eligible)proved=false;
+++    const bool pilot=staged>=2 && boeShadow && physical && physical==shadowPhysical &&
++         boeCompare(sinceShadow,before,shadowEpoch,scan->getVirtualAddress(),shadowAddress,native_gop_transfers,shadowTransfers);
++     const unsigned route=!eligible?0u:proved?2u:pilot?1u:0u;
++     clock_interval_to_deadline(route?250:(boeNative+boeScaled?80:200),kMillisecondScale,&deadline);
++@@ -257,7 +262,7 @@
++                 if(old[i]==fresh[i])continue;
++                 ++transition;++checked;if(fresh[i]!=panel[i])++wrong;
++             }
++-            boeLine(2,transition,wrong);
+++            if(transition || wrong || staged<=10 || !(staged%32))boeLine(2,transition,wrong);
++         }
++         if(wrong) {
++             blocked=true;sinceShadow=0;++bad;
++@@ -265,6 +270,9 @@
++         }
++         if(!status && route==1 && transition && !wrong) {
++             proved=true;sinceShadow=0;++proofs;changed+=transition;
+++            // The worker has finished and the gate serializes shadow ownership.
+++            // Direct swaps do not use this allocation. Free it outside the gate.
+++            retired=boeShadow;boeShadow=nullptr;triedShadow=false;
++         } else if(!status && route==2) {
++             sinceShadow=0;++direct;directWait+=waited;directCheck+=boeUs(start);
++         } else if(!status) {
++@@ -273,17 +281,21 @@
++             }
++             const uint32_t epoch=__atomic_load_n(&native_legacy_transfer_calls,__ATOMIC_RELAXED);
++             const uint64_t addr=scan->getVirtualAddress(),transfers=native_gop_transfers;
++-            const bool compare=boeCompare(sinceShadow,epoch,shadowEpoch,addr,shadowAddress,transfers,shadowTransfers);
+++            const bool compare=physical && physical==shadowPhysical &&
+++                boeCompare(sinceShadow,epoch,shadowEpoch,addr,shadowAddress,transfers,shadowTransfers);
++             const unsigned priorFrames=sinceShadow;sinceShadow=0;
++             uint64_t writeAt=mach_absolute_time();
++             validUs+=boeUs(start);
++-            uint64_t written=native_legacy_copy_diff((volatile void *)addr,scan->getLength(),
+++            // With zero transitions the proof loop already compared every pixel.
+++            // Recheck the epoch above and keep the periodic full-copy limit.
+++            const bool identical=route==1 && compare && !transition && !wrong;
+++            uint64_t written=identical?0:native_legacy_copy_diff((volatile void *)addr,scan->getLength(),
++                 row,raw,boeSize,6400,1600,2560,boeShadow,compare);
++             if(written==UINT64_MAX) {
++                 if(!native_legacy_copy_pixels((volatile void *)addr,scan->getLength(),row,raw,boeSize,6400,1600,2560))status=95;
++                 written=boeSize;
++             } else {
++-                shadowEpoch=epoch;shadowAddress=addr;shadowTransfers=transfers;
+++                shadowEpoch=epoch;shadowAddress=addr;shadowPhysical=physical;shadowTransfers=transfers;
++                 sinceShadow=compare?priorFrames+1:1;
++                 if(compare)++deltas;
++             }
++@@ -304,6 +316,7 @@
++     }
++     IOLockWakeup(gate,&swap,false);
++     IOLockUnlock(gate);
+++    if(retired)IOFreeData(retired,boeSize);
++     OSSafeReleaseNULL(frame.map);frame.memory->release();
++     return status==0;
++ }
 diff --git a/patches/boe-graphics/present/output/motion/BoeMotion.h b/patches/boe-graphics/present/output/motion/BoeMotion.h
 new file mode 100644
 index 0000000..1ceab44
@@ -2410,13 +2500,29 @@ index 0000000..1ceab44
 +}  // namespace boe_motion
 diff --git a/patches/boe-graphics/present/output/motion/README.md b/patches/boe-graphics/present/output/motion/README.md
 new file mode 100644
-index 0000000..ee31654
+index 0000000..3c96936
 --- /dev/null
 +++ b/patches/boe-graphics/present/output/motion/README.md
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,121 @@
 +<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 +<!-- Source: TB321FU BOE .184, local timed 0017 receipts and pinned references below. -->
 +# Adaptive BOE output on the Y700 Gen 3
++
++## Follow-up 0019, 2026-12-29
++
++Apply [0019](0019-boe-shadow.patch) after generating and applying the
++local 0018 diff. The Metal worker is unchanged. The proof of direct
++output still requires a real change and panel readback. A proof pass
++that compared every pixel and found no changes can omit the second
++diff scan if the mapping and transfer counters still agree. The regular
++full-refresh limit still applies. The first successful proof retires
++the 16,384,000-byte CPU shadow outside the lock. If the target goes
++away, staging must establish a fresh shadow and prove direct output
++again. In the host fixture, 58 static proof frames drop from 58 extra
++diff scans to zero. Frame 61 still repairs an intentionally stale pixel.
++Use `GOP` and `Q` as for 0017 and run `python3 -IB ../test-output.py --optimized`
++from this directory. Only host and object checks have run.
++The earlier RAM candidate discussed below predates 0019.
 +
 +The 2026-12-29 build is an offline RAM candidate for macOS 27.3,
 +26C5035r and Adreno 750. It follows the [0017 display path](../README.md).
@@ -2962,16 +3068,16 @@ index 0000000..0bc8994
 +a.patch.write_text(prefix+''.join(parts))
 diff --git a/patches/boe-graphics/present/output/test-output.py b/patches/boe-graphics/present/output/test-output.py
 new file mode 100755
-index 0000000..5d1dd49
+index 0000000..7395a44
 --- /dev/null
 +++ b/patches/boe-graphics/present/output/test-output.py
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,201 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +# Source: BOE 0015 test-gate.py, UniXNU NativeGOPPresenter.
 +# Run the compiled presenter's actual policy on model memory. No access to USB.
 +from pathlib import Path
-+import os,subprocess as sp
++import os,subprocess as sp,sys
 +here=Path(__file__).resolve().parent
 +Q,GOP=[Path(os.environ[k]) for k in ('Q','GOP')]
 +s=(GOP/'NativeGOPPresenter.cpp').read_text()
@@ -3003,6 +3109,11 @@ index 0000000..5d1dd49
 +'''+take('    void *boeShadow','    // The compositor'))
 +prefix=prefix.replace('completeSwap(uint64_t,int)','completeSwap(uint64_t,int,uint32_t)')
 +code='#include <cstdlib>\n'+prefix+r'''
++unsigned diffPasses,shadowRetirements;
++#define native_legacy_copy_diff(...) (++diffPasses,native_legacy_copy_diff(__VA_ARGS__))
++void IOFreeData(void *ptr,size_t size){
++    assert(ptr && size==boeSize);++shadowRetirements;free(ptr);
++}
 +using UInt32=unsigned;
 +using IOOptionBits=unsigned;
 +constexpr int kIOReturnUnsupported=3,kIOReturnNotReady=4,kIOMapInhibitCache=8;
@@ -3086,23 +3197,65 @@ index 0000000..5d1dd49
 +        draw(0);assert(blockBytes==boeSize);
 +        src[1]=1;rgb[1]|=0x10000;draw(0);
 +        assert(screen==rgb && blockBytes==boeSize+64 && deltas==1);
++        auto scans=diffPasses;
 +        draw(1);assert(!c.proved && !direct && !changed && blockBytes==boeSize+64);
++        if(optimized)assert(diffPasses==scans && screen==rgb && c.boeShadow);
 +        ++native_legacy_transfer_calls;draw(0);assert(blockBytes==boeSize*2+64);
 +        scan.pa+=16384;draw(0);scan.pa-=16384;
++        if(optimized)draw(0); // establish the shadow on the restored physical scanout
 +        src[321]=1;rgb[321]|=0x10000;
 +        if(fail==1)c.test=5;
++        auto retires=shadowRetirements;
 +        draw(1);
 +        if(fail==1){
 +            assert(c.blocked && !c.proved && !proofs && bad==1 && screen==rgb);
++            assert(c.boeShadow && shadowRetirements==retires);
 +            draw(0);continue;
 +        }
 +        assert(c.proved && proofs==1 && changed==1 && screen==rgb);
++        if(optimized)assert(!c.boeShadow && shadowRetirements==retires+1);
 +        src[0]=1;rgb[0]|=0x10000;
 +        if(fail==2)c.test=5;
 +        auto want=rgb;auto stored=blockBytes;
 +        draw(2,fail!=2);
 +        if(fail==2){assert(c.disabled && bad==1 && direct==0);continue;}
 +        assert(screen==want && rgb!=want && direct==1 && blockBytes==stored && checked==145);
++        if(optimized){
++            // The VA alone cannot identify the original scanout. Rebuild
++            // the staging state and prove a new transition after a remap.
++            scan.pa+=16384;std::copy(want.begin(),want.end(),rgb.begin());
++            draw(0);assert(!c.proved && screen==want && c.boeShadow);
++            scan.pa-=16384;
++            draw(0);assert(!c.proved && screen==want);
++            src.back()=1;rgb.back()|=0x10000;
++            draw(1);assert(c.proved && screen==rgb && !c.boeShadow);
++            assert(shadowRetirements==retires+2);
++        }
++    }
++    if(optimized)puts("PASS unchanged proof avoids second diff scan, shadow released, remap requires fresh proof");
++    {
++        // Exercise the real 60-frame limit. The first two frames establish
++        // staging, then a static desktop keeps the direct proof pending.
++        NativeGOPPresenter c;
++        c.mapping=&buf;c.targetReady=true;
++        std::fill(src.begin(),src.end(),0);std::fill(rgb.begin(),rgb.end(),0xff000000);
++        staged=deltas=proofs=direct=bad=checked=changed=0;
++        auto draw=[&]{
++            ++native_legacy_transfer_calls;
++            assert(c.convert(&m,1600*8,1600,2560,&scan,6400,table));
++            assert(!c.locked && !c.swap.offered && !c.proved && m.refs==1);
++        };
++        draw();draw();
++        const unsigned start=diffPasses;
++        for(unsigned i=2;i<60;++i){draw();assert(last==1);}
++        const unsigned repeats=diffPasses-start;
++        assert(repeats==(optimized?0u:58u));
++        assert(c.sinceShadow==60 && blockBytes==boeSize && !proofs);
++        screen.back()=0; // Simulate an external stale pixel at the refresh boundary.
++        draw();
++        assert(last==0 && diffPasses==start+repeats+1 && c.sinceShadow==1);
++        assert(screen==rgb && blockBytes==2*boeSize && deltas==59);
++        printf("PASS 58 static proofs, %u extra diff scans, periodic full refresh repaired last pixel\n",repeats);
 +    }
 +    failAlloc=true;
 +    NativeGOPPresenter f;f.mapping=&buf;f.targetReady=true;
@@ -3116,7 +3269,8 @@ index 0000000..5d1dd49
 +}
 +'''
 +(Q/'gate-output.cpp').write_text(code)
-+sp.run(['clang++','-std=c++17','-O2','-Wall','-Werror','-fsanitize=address,undefined',
++assert sys.argv[1:] in ([], ['--optimized'])
++sp.run(['clang++','-std=c++17','-Doptimized='+str(int('--optimized' in sys.argv)),'-O2','-Wall','-Werror','-fsanitize=address,undefined',
 +        '-fno-sanitize-recover=all','-I',GOP,Q/'gate-output.cpp','-o',Q/'gate-output'],check=True)
 +sp.run([Q/'gate-output'],check=True)
 diff --git a/patches/boe-graphics/present/test-gate.py b/patches/boe-graphics/present/test-gate.py
