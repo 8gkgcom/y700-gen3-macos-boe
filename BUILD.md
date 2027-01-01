@@ -153,6 +153,7 @@ python3 -IB check.py "$FULL" --sdk "$SDK" --xnu "$XNU"
 | `gpu.worker_samples` | 分辨率对应的稀疏采样条数、采样累计耗时和最大值。样本只覆盖部分任务，不能推算交互帧率。 |
 | `gpu.last_coherent.staging` | 同一组完整计数中的暂存写入量，以及相对这些暂存帧每次全写节省的字节。直写帧不计入节省量。 |
 | `gpu.mapping`、`gpu.exit_code` | 映射和导入结果，以及程序退出码。映射成功后仍须检查直写和回读。 |
+| `gpu.launcher_return` | 启动脚本报告的返回值。程序未输出 `exit` 时，`return` 也会结束就绪后的计数区间。脚本跳过启动时也会输出 `return 80`，因此该值不单独计入故障数。 |
 
 ## 5. 机主自行准备的输入
 

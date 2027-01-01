@@ -19,7 +19,7 @@ FORMS = {
     'service': 'GPU: service %', 'choose': 'GPU: choose % % % % %',
     'test': 'GPU: test % pixels % bad % us %', 'active': 'GPU: active % %',
     'imports': 'GPU: imports % %', 'mismatch': 'GPU: mismatch % %',
-    'exit': 'GPU: exit %', 'unsupported': 'GPU: tune unsupported',
+    'exit': 'GPU: exit %', 'return': 'GPU: return %', 'unsupported': 'GPU: tune unsupported',
     'tune_failed': 'GPU: tune fallback', 'start': 'GPU: start',
     'ready': 'GPU: ready',
     'sample': 'GPU: jobs % source % us %',
@@ -39,6 +39,8 @@ def valid(name, values):
     if name not in FORMS or type(values) is not list or len(values) != FORMS[name].count('%'):
         return False
     if any(type(v) is not int or not 0 <= v <= LIMIT for v in values):
+        return False
+    if name == 'return' and values[0] > 255:
         return False
     if name in ('choose', 'test', 'mismatch') and values[0] not in (1600, 1280):
         return False
@@ -98,7 +100,8 @@ def summary(events):
             last, batch, choices, tests, clean = {}, {}, {}, {}, None
         if name == 'ready':
             ready = running = True
-        if name == 'exit':
+        # The launcher can report a return even if the worker never printed its exit.
+        if name in ('exit', 'return'):
             running = False
         if name == 'sample' and running and values[0]>sequence:
             sequence, width, us = values
@@ -193,6 +196,7 @@ def summary(events):
                 before_ready=pre, after_ready_deltas=post, ready_observed=ready,
                 mapping=dict(result=mapped[0],imported=bool(mapped[1])) if mapped else None,
                 worker_samples=sampled,exit_code=last.get('exit',[None])[0],
+                launcher_return=last.get('return',[None])[0],
                 integer_active=dict(native=bool(active[0]), scaled=bool(active[1])) if active else None,
                 unsupported='unsupported' in last, import_sample=cache, last_coherent=clean,
                 incomplete_reports=incomplete, faults_or_fallbacks=failures, interactive_fps=None)
