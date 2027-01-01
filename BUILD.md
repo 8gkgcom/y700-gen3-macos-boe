@@ -3,7 +3,73 @@
 
 [返回项目说明](README.md) · [版本和来源](NOTICE.md)
 
-先完成第 1 节即可阅读和修改代码。第 2 节生成内核配置。后续章节需要自己准备对应设备的输入或开发工具。以下命令都从本仓库根目录执行，变量在同一个 Bash 会话里使用。
+## 0038E 入口
+
+要对照实机 USB 和外屏结果，先运行这一节。第 1–6 节另列早期补丁的独立用法、显示助手编译和上游工具链。两条流程使用不同的输出目录。还原和测试都无需连接设备，也不会生成可刷镜像。
+
+### 最短复现路径
+
+在 Linux 或 WSL2 的 Linux 文件系统中运行。需要 Git、Bash、Python 3.11+、awk、C++17 编译器及常用 GNU 工具。完整模拟还需要 Clang、LLVM 和 sanitizer 运行库。请保留 LF 行尾，确保临时目录允许执行程序。初次下载使用 GitHub 上的[固定提交](NOTICE.md)。
+
+```bash
+git -c core.autocrlf=false clone https://github.com/8gkgcom/y700-gen3-macos-boe.git
+cd y700-gen3-macos-boe
+umask 077
+sha256sum -c SHA256SUMS
+E="$(dirname "$(pwd -P)")/boe-work-0038e"
+python3 -IB prepare38.py "$E"
+python3 -IB check38.py "$E"
+```
+
+已有离线 Git 镜像时，在 `prepare38.py` 命令后加 `--mirror /path/to/mirrors`。镜像目录内需有名为 `unixnu-y700-gen3` 和 `GopFramebuffer` 的两个仓库，均含固定提交。每次还原需指定仓库外的新目录。不要对旧工作树重复应用补丁。
+
+快速测试会核对 75 个文件，运行真实解析器并重放一组精简的数字状态。预期看到 `PASS DP replay: HPD, Supply / UsbPath / Changed, zero frames`。这表示成功识别了已知故障。另有控制中心、定位有效性、更新保护、桌面启动条件、USB 统计和新旧记录的隔离测试。修改驱动前请保留一份原始还原目录，以便核对差异。
+
+### 还原出来的源码
+
+| 相对 `$E` 的位置 | 对应内容 |
+| --- | --- |
+| `device/` | 含基础补丁和 [09](09-boe-device.patch)、[10](10-boe-0038e.patch)、[11](11-boe-apps.patch)、[12](12-boe-cdsp.patch) 的设备树。分版补丁在 `patches/`，不必直接编辑嵌套差异文件。 |
+| `driver-0038e/package/` | 实机版本的 USB 与电源驱动源码。重点检查 `power/Tb321fuBattery.cpp`、`usb/Tb321fuUsb3.cpp` 和 `usb/Tb321fuUsbWake.cpp`。 |
+| `driver-0038e/v32/` | 从 0032 至 0038E 依次叠加的公共代码。共享资源判断见 `Combo.inc` 中的 `parkHub`。目录名沿用最初的 v32。 |
+| `device/patches/boe-0038e/` | 挂起后接管、故障重放、对照实验和 `observe/state.py`。USB 模式为可选整数，缺失时不推断挂起状态。 |
+| `media-0038e/` | 单独合成的电源、背光、按键和音频 HAL 实验。请勿整目录覆盖已校验的驱动快照。 |
+| `device/apps/` | 控制中心、定位、更新保护与旋转逻辑。会话启动脚本需要本地配置 `BOE_CONSOLE_USER` 并匹配控制台 UID 501，留空不启动。 |
+| `device/package/npu/`、`device/apps/boe-npu/` | CDSP 传输、计算样例和 Core ML 模型实验。还原与测试不会给 CDSP 上电。 |
+| `device/patches/boe-storage/` | 存储描述、挂载可见性与容量检查。没有重新分区步骤。 |
+
+[prepare38.py](prepare38.py) 先调用基础脚本并启用 `--usb --media`，再按源码依赖次序合成各子目录。与前一版对照时，0038E 只重新编译了表中的 3 个 USB 和电源编译单元。相关背光、按键和休眠配套文件按固定基线还原。[driver38-files.json](driver38-files.json) 覆盖该次驱动构建的 75 个源码输入，不能用于验证整机镜像。
+
+### 完整模拟与显示代码
+
+在同一终端执行。下例采用 Clang 22。确保对应的 `clang`、`clang++` 和 LLVM 工具位于 PATH 中。完整模拟会多次编译 C/C++，运行耗时数分钟。
+
+```bash
+export CC=clang-22 CXX=clang++-22
+python3 -IB check38.py "$E" --full
+python3 -IB check.py "$E"
+```
+
+`--full` 在临时目录运行 0038E 板级模拟、旧版对照、延迟开启镜像及单次 HPD 换线测试。模拟流和模拟帧只用于回归。实机需要另外核对接收端、可见画面、键鼠输入与供电。运行 `check.py` 可覆盖旧版主机测试，选装 Node.js 可增加旋转用例。
+
+如需还原显示侧，按照第 3 节用 `rc5` 模式构建并签名本地 `boe-present`，再使用新目录。
+
+```bash
+python3 -IB prepare38.py "${E}-display" --worker "$PRE/boe-present"
+python3 -IB check38.py "${E}-display"
+```
+
+显示侧在 `display-0038e/drivers/GopFramebuffer/`，包含排空与交接补丁。签名绑定使用本地构建结果，因此不同签名会改变生成文件。无 `--worker` 时只保留相关源码和补丁。RC5 提供双缓冲实验代码，0038E 本轮实机采用单缓冲。早期 `framework.py` 不会自动把上述独立快照合进完整固件。
+
+### 提交协作改动
+
+请注明修改的子目录和补丁依赖，提供精简的主机用例和已验证的接线方式。新增 USB 或视频改动时，请分别保留电脑模式、无外接电源的扩展坞和直连供电显示器的对照结果。只提交对应源码差异，避免提交整个还原目录、固件、设备日志或含本地签名的生成文件。
+
+---
+
+## 01–08 基础组件与工具链
+
+先完成第 1 节即可阅读和修改基础代码。第 2 节生成内核配置。后续章节需要自己准备对应设备的输入或开发工具。以下命令都从本仓库根目录执行，变量在同一个 Bash 会话里使用。
 
 ## 源码索引
 
@@ -183,7 +249,7 @@ python3 -IB radio.py "$OUT" --wifi "$KIWI" --bt "$BT"
 
 ### 本机存储
 
-`device/scripts/boe-capacity.py` 是全新安装前的只读容量估算工具。`--gpt` 读取已在本地验证的 JSON 摘要，所需字段见 `device/tests/storage/test-capacity.py`。`--root` 和 `--seed` 分别指向自己的 SHNGROOT 和 DBRDISK1 文件。该工具不读取实时分区表，也不扩展现有文件系统。规划结果和旧数据布局不兼容。200 GiB 只在一台设备的特定全新安装布局上验证到首启，不能直接用作其他设备的参数。
+`device/scripts/boe-capacity.py` 是全新安装前的只读容量估算工具。`--gpt` 读取已在本地验证的 JSON 摘要，所需字段见 `device/tests/storage/test-capacity.py`。`--root` 和 `--seed` 分别指向自己的 SHNGROOT 和 DBRDISK1 文件。该工具不读取实时分区表，也不扩展现有文件系统。规划结果和旧数据布局不兼容。200 GiB 仅在一台设备的特定全新安装布局上验证了首启和后续重启，不能直接用作其他设备的参数。
 
 下方 `storage.py` 使用不同的二进制输入。
 
