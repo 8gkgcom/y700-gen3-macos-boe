@@ -1,0 +1,3572 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Source: BOE TB321FU adaptation. Per-file licenses and upstream attribution apply. See NOTICE.md.
+
+diff --git a/apps/boe-npu/Check.m b/apps/boe-npu/Check.m
+new file mode 100644
+index 0000000..7df3874
+--- /dev/null
++++ b/apps/boe-npu/Check.m
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: Core ML compilation and prediction APIs. Synthetic diagnostic only.
++#import <AppKit/AppKit.h>
++#import "Dense29.h"
++#include "CdspFirmware.h"
++#include <stdio.h>
++#include <string.h>
++static BOOL inventory(void) {
++    NSString *dir=@"/private/var/ngpu/boe29";
++    for (unsigned role=0;role<BOE_IMAGES;role++) {
++        NSString *file=[dir stringByAppendingPathComponent:role?@"cdsp.mbn":@"cdsp_dtb.mbn"];
++        NSData *data=[NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:nil];
++        BoePlan plan;
++        if (!data || boe_cdsp_plan(&plan,role,(BoeBlob){data.bytes,data.length})) return NO;
++    }
++    return YES;
++}
++static MLMultiArray *tensor(int n,NSError **err) {
++    return [[MLMultiArray alloc] initWithShape:@[@(n)] dataType:MLMultiArrayDataTypeInt32 error:err];
++}
++static int compare(MLModel *model,unsigned route,NSError **err) {
++    if (!boeChooseTestBackend(route)) return 1;
++    for (unsigned step=1;step<=4;step++) {
++        BoeInput v={.abi=BOE_ABI,.ticket=step};BoeOutput oracle={0};
++        MLMultiArray *x=tensor(32,err),*w=tensor(1024,err),*b=tensor(32,err);
++        if (!x || !w || !b) return 2;
++        for(int i=0;i<32;i++) {
++            v.x[i]=step==1?0:(int)((i*29+step*17)%256)-128;
++            v.b[i]=i*17-150;
++            x[i]=@(v.x[i]);b[i]=@(v.b[i]);
++            for(int j=0;j<32;j++) {
++                v.w[i][j]=(int)((step*5+i*7+j*3)%63)-31;
++                w[i*32+j]=@(v.w[i][j]);
++            }
++        }
++        if (boe_reference(&v,&oracle)) return 3;
++        id<MLFeatureProvider> f=[[MLDictionaryFeatureProvider alloc]initWithDictionary:@{@"x":x,@"w":w,@"bias":b} error:err];
++        if (!f) return 4;
++        id<MLFeatureProvider> out=[model predictionFromFeatures:f error:err];
++        if (!out) return 5;
++        MLMultiArray *y=[out featureValueForName:@"y"].multiArrayValue;
++        if (boeLastBackend()!=route || y.count!=32 || y.dataType!=MLMultiArrayDataTypeInt32) return 6;
++        for (int j=0;j<32;j++) if (oracle.y[j]!=y[j].intValue) return 7;
++    }
++    return 0;
++}
++static NSString *run(unsigned route,int *rc) {
++    BOOL ready=boeDevicePresent();
++    BOOL fw=inventory();
++    NSString *status=[NSString stringWithFormat:@"固件布局%@    CDSP 服务%@",
++        fw?@"已核对":@"不可用",ready?@"已注册":@"未接通"];
++    if (!route) { *rc=ready && fw?0:20;return status; }
++    if (route==BOE_HVX && (!ready || !fw)) { *rc=21;return [status stringByAppendingString:@"\n硬件测试未执行，没有回退到 CPU。"]; }
++    NSError *err=nil;
++    NSURL *spec=[NSBundle.mainBundle URLForResource:@"Dense29" withExtension:@"mlmodel"];
++    NSURL *url=spec?[MLModel compileModelAtURL:spec error:&err]:nil;
++    MLModelConfiguration *cfg=[MLModelConfiguration new];
++    // Only our custom model dispatches the op. Do not ask Core ML to select an Apple accelerator.
++    cfg.computeUnits=MLComputeUnitsCPUOnly;
++    MLModel *model=url?[MLModel modelWithContentsOfURL:url configuration:cfg error:&err]:nil;
++    *rc=model?compare(model,route,&err):22;
++    if (url && [url.pathExtension isEqualToString:@"mlmodelc"]) {
++        NSString *tmp=[NSTemporaryDirectory().stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
++        if ([url.path.stringByResolvingSymlinksInPath hasPrefix:tmp])
++            [[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
++    }
++    NSString *label=route==BOE_HVX?@"Hexagon HVX":route==BOE_REFERENCE?@"CPU 对照":@"内存回环模拟";
++    if (*rc) return [NSString stringWithFormat:@"%@\nCore ML %@ 未通过（%d，%ld）",status,label,*rc,(long)err.code];
++    return [NSString stringWithFormat:@"%@\nCore ML %@ 通过，128 个输出一致。%@",status,label,
++        route==BOE_HVX?@"":@"\n此次未使用 NPU。"];
++}
++int main(int argc,const char **argv) {
++    @autoreleasepool {
++        BOOL gui=argc==1 || (argc==2 && !strncmp(argv[1],"-psn_",5));
++        unsigned route=BOE_LOOPBACK;
++        if (!gui) {
++            if (argc!=2) return 64;
++            if (!strcmp(argv[1],"--status")) route=0;
++            else if (!strcmp(argv[1],"--cpu")) route=BOE_REFERENCE;
++            else if (!strcmp(argv[1],"--hvx")) route=BOE_HVX;
++            else if (strcmp(argv[1],"--loopback")) return 64;
++        }
++        if (gui) [NSApplication sharedApplication];
++        int rc=0;NSString *text=run(route,&rc);
++        if (gui) {
++            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++            NSAlert *alert=[NSAlert new];alert.messageText=@"Y700 · 0029 计算测试";
++            alert.informativeText=text;[NSApp activateIgnoringOtherApps:YES];[alert runModal];
++        } else puts(text.UTF8String);
++        return rc;
++    }
++}
+diff --git a/apps/boe-npu/Dense29.h b/apps/boe-npu/Dense29.h
+new file mode 100644
+index 0000000..79d3df1
+--- /dev/null
++++ b/apps/boe-npu/Dense29.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: CoreML/MLCustomModel.h and BOE 0029 typed tensors.
++#import <CoreML/CoreML.h>
++#import <CoreML/MLCustomModel.h>
++#include "BoeTensor.h"
++@interface TB321FUDense29 : NSObject<MLCustomModel>
++@end
++BOOL boeDevicePresent(void);
++#ifdef BOE_DIAGNOSTIC
++BOOL boeChooseTestBackend(unsigned backend);
++unsigned boeLastBackend(void);
++#endif
+diff --git a/apps/boe-npu/Dense29.m b/apps/boe-npu/Dense29.m
+new file mode 100644
+index 0000000..b8d3547
+--- /dev/null
++++ b/apps/boe-npu/Dense29.m
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: MLCustomModel, IOConnectCallStructMethod and Tb321fuCdspUserClient.
++// Apps using the adapter without BOE_DIAGNOSTIC can request hardware only.
++#import "Dense29.h"
++#import <IOKit/IOKitLib.h>
++#include <stdatomic.h>
++#ifdef BOE_DIAGNOSTIC
++#include "TransportTest.h"
++static atomic_uint chosen=BOE_HVX,finished=0;
++BOOL boeChooseTestBackend(unsigned b) {
++    if (b!=BOE_HVX && b!=BOE_REFERENCE && b!=BOE_LOOPBACK) return NO;
++    atomic_store(&chosen,b);atomic_store(&finished,0);return YES;
++}
++unsigned boeLastBackend(void){return atomic_load(&finished);}
++#endif
++static atomic_uint ticket;
++static io_service_t device(void) {
++    return IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceMatching("Tb321fuCdsp"));
++}
++BOOL boeDevicePresent(void) {
++    io_service_t s=device();if(!s)return NO;
++    IOObjectRelease(s);return YES;
++}
++static int runHardware(const BoeInput *in,BoeOutput *out) {
++    io_service_t s=device();
++    if (!s) return -100;
++    io_connect_t c=IO_OBJECT_NULL;
++    kern_return_t k=IOServiceOpen(s,mach_task_self(),0,&c);
++    IOObjectRelease(s);
++    if (k || !c) return -101;
++    size_t len=sizeof(*out);
++    k=IOConnectCallStructMethod(c,0,in,sizeof(*in),out,&len);
++    IOServiceClose(c);
++    return k || len!=sizeof(*out)?-102:0;
++}
++static id problem(NSError **err,NSInteger code,NSString *message) {
++    if (err) *err=[NSError errorWithDomain:@"local.boe.dense29" code:code userInfo:@{NSLocalizedDescriptionKey:message}];
++    return nil;
++}
++static BOOL feature(MLFeatureDescription *d,NSInteger size) {
++    return d && d.type==MLFeatureTypeMultiArray && !d.isOptional &&
++        d.multiArrayConstraint.dataType==MLMultiArrayDataTypeInt32 &&
++        [d.multiArrayConstraint.shape isEqualToArray:@[@(size)]];
++}
++static MLMultiArray *array(id<MLFeatureProvider> f,NSString *key,NSInteger length) {
++    MLFeatureValue *v=[f featureValueForName:key];
++    if (!v || v.type!=MLFeatureTypeMultiArray || v.isUndefined) return nil;
++    MLMultiArray *a=v.multiArrayValue;
++    if (!a || a.dataType!=MLMultiArrayDataTypeInt32 || a.count!=length ||
++        ![a.shape isEqualToArray:@[@(length)]]) return nil;
++    return a;
++}
++@implementation TB321FUDense29
++-(instancetype)initWithModelDescription:(MLModelDescription *)m
++                    parameterDictionary:(NSDictionary<NSString *,id> *)params
++                                  error:(NSError **)err {
++    if (!(self=[super init])) return nil;
++    NSDictionary *ins=m.inputDescriptionsByName,*outs=m.outputDescriptionsByName;
++    if (params.count || ins.count!=3 || outs.count!=1 || !feature(ins[@"x"],32) ||
++        !feature(ins[@"w"],1024) || !feature(ins[@"bias"],32) || !feature(outs[@"y"],32))
++        return problem(err,1,@"需要 32 维输入、1024 个权重、32 个偏置和 32 维输出。");
++    return self;
++}
++-(id<MLFeatureProvider>)predictionFromFeatures:(id<MLFeatureProvider>)input
++                                       options:(MLPredictionOptions *)options error:(NSError **)err {
++    (void)options;
++    MLMultiArray *x=array(input,@"x",32),*w=array(input,@"w",1024),*b=array(input,@"bias",32);
++    if (!x || !w || !b) return problem(err,2,@"模型输入形状或类型错误");
++    BoeInput a={.abi=BOE_ABI,.ticket=atomic_fetch_add(&ticket,1)+1};
++    for (int i=0;i<BOE_N;i++) {
++        int value=x[i].intValue;
++        if (value < -128 || value > 127) return problem(err,3,@"输入超出 int8 范围");
++        a.x[i]=(int8_t)value;a.b[i]=b[i].intValue;
++        for (int j=0;j<BOE_N;j++) {
++            int z=w[i*BOE_N+j].intValue;
++            if (z < -128 || z > 127) return problem(err,4,@"权重超出 int8 范围");
++            a.w[i][j]=(int8_t)z;
++        }
++    }
++    if (!boe_valid(&a)) return problem(err,5,@"偏置或任务编号无效");
++    unsigned target=BOE_HVX;
++    BoeOutput reply={0};
++    int rc=0;
++#ifdef BOE_DIAGNOSTIC
++    target=atomic_load(&chosen);atomic_store(&finished,0);
++    if (target==BOE_REFERENCE) rc=boe_reference(&a,&reply);
++    else if (target==BOE_LOOPBACK) {
++        BoeLoop *l=NULL;
++        if (posix_memalign((void**)&l,4096,sizeof(*l))) return problem(err,6,@"无法分配内存");
++        rc=boe_loop_open(l);
++        if (!rc) rc=boe_loop_call(l,&a,&reply,LOOP_OK);
++        free(l);
++    } else
++#endif
++    {
++        rc=runHardware(&a,&reply);
++    }
++    if (rc || !boe_reply(&reply,a.ticket,target))
++        return problem(err,rc?rc:-103,rc==-100?@"CDSP 硬件服务未接通":@"推理失败或返回标记不匹配");
++    MLMultiArray *y=[[MLMultiArray alloc]initWithShape:@[@32] dataType:MLMultiArrayDataTypeInt32 error:err];
++    if (!y) return nil;
++    for (unsigned i=0;i<BOE_N;i++) y[i]=@(reply.y[i]);
++    MLDictionaryFeatureProvider *result=[[MLDictionaryFeatureProvider alloc]initWithDictionary:@{@"y":y} error:err];
++#ifdef BOE_DIAGNOSTIC
++    if (result) atomic_store(&finished,reply.backend);
++#endif
++    return result;
++}
++@end
+diff --git a/apps/boe-npu/TransportTest.c b/apps/boe-npu/TransportTest.c
+new file mode 100644
+index 0000000..d1b8957
+--- /dev/null
++++ b/apps/boe-npu/TransportTest.c
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: paired QcomGlink endpoints on ordinary memory, diagnostic build only.
++ */
++#include "TransportTest.h"
++static int syncPage(void *ctx,int toDevice) {
++    BoeLoop *l=ctx;
++    return l->mode==(toDevice?LOOP_SYNC:LOOP_RECEIVE);
++}
++static void answer(void *ctx,QcomGlinkChannel *c,const uint8_t *b,uint32_t n) {
++    BoeLoop *l=ctx;BoeMessage m;BoeMeta h;
++    if (n!=40 || c!=l->remote) return;
++    __builtin_memcpy(&m,b,sizeof m);
++    __builtin_memcpy(&h,l->page,sizeof h);
++    if (m.bytes!=4096 || m.sc!=0x10100 || m.handle!=0x93 || m.dma!=0x10000000 || (m.context&65535)!=0x101 ||
++        m.client!=9 || m.tid!=1 || h.arg[0].len!=1192 || h.arg[1].len!=140 ||
++        h.arg[0].pv!=m.dma+512 || h.arg[1].pv!=m.dma+1792) return;
++    for (unsigned i=0;i<2;i++)
++        if (h.map[i].num!=1 || h.map[i].index!=i || h.page[i].address!=m.dma || h.page[i].bytes!=4096) return;
++    l->requests++;
++    if (l->mode==LOOP_DROP) return;
++    BoeInput in; BoeOutput out={0};
++    __builtin_memcpy(&in,l->page+512,sizeof in);
++    int rc=boe_vectors(&in,&out);
++    if (l->mode==LOOP_ID) out.ticket++;
++    if (l->mode==LOOP_BACKEND) out.backend=BOE_HVX;
++    __builtin_memcpy(l->page+1792,&out,sizeof out);
++    BoeResponse reply={m.context,l->mode==LOOP_REMOTE?-5:rc,0};
++    if (l->mode==LOOP_STALE) reply.context^=65536;
++    qcom_glink_send(&l->peer,c,&reply,l->mode==LOOP_SHORT?9:16);
++}
++int boe_loop_open(BoeLoop *l) {
++    if (!l || ((uintptr_t)l&4095)) return BOE_INVALID;
++    __builtin_memset(l,0,sizeof *l);
++    QcomGlinkFifo a={&l->heads[0],&l->heads[1],l->fifo[0],2048};
++    QcomGlinkFifo b={&l->heads[2],&l->heads[3],l->fifo[1],2048};
++    qcom_glink_init(&l->local,a,b,0,0);
++    qcom_glink_init(&l->peer,b,a,0,0);
++    const QcomGlinkClient glue={0,answer};
++    l->remote=qcom_glink_channel(&l->peer,BOE_RPC_CHANNEL,128,4,l->intents,&glue,l,0);
++    BoePort p={&l->local,5,0x93,9,BOE_LOOPBACK,0x10000000,l->page,l,syncPage};
++    if (!l->remote || boe_rpc_init(&l->rpc,&p)) return BOE_DOWN;
++    for (unsigned i=0;i<16;i++) {
++        if (qcom_glink_poll(&l->peer)<0 || boe_rpc_poll(&l->rpc)<0) return BOE_DOWN;
++    }
++    return l->rpc.up && l->remote->up?0:BOE_DOWN;
++}
++int boe_loop_call(BoeLoop *l,const BoeInput *in,BoeOutput *out,unsigned mode) {
++    if (!l || !out) return BOE_INVALID;
++    *out=(BoeOutput){0};
++    l->mode=mode;
++    int submitted=0;
++    for (unsigned i=0;i<BOE_STEPS;i++) {
++        if (qcom_glink_poll(&l->peer)<0 || boe_rpc_poll(&l->rpc)<0) return BOE_DOWN;
++        if (!submitted) {
++            int rc=boe_rpc_submit(&l->rpc,in,i,64);
++            if (rc<0) return rc;
++            submitted=rc==0;
++        } else {
++            int rc=boe_rpc_collect(&l->rpc,out,i);
++            if (rc!=BOE_WAIT) return rc;
++        }
++    }
++    return BOE_TIMEOUT;
++}
+diff --git a/apps/boe-npu/TransportTest.h b/apps/boe-npu/TransportTest.h
+new file mode 100644
+index 0000000..69093f6
+--- /dev/null
++++ b/apps/boe-npu/TransportTest.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: BOE 0029 diagnostic-only GLINK paired FIFOs. No hardware path.
++ */
++#pragma once
++#include "CdspLink.h"
++enum { LOOP_OK, LOOP_STALE, LOOP_REMOTE, LOOP_ID, LOOP_BACKEND, LOOP_SHORT, LOOP_DROP, LOOP_SYNC, LOOP_RECEIVE };
++typedef struct {
++    BoeRpc rpc;
++    QcomGlink local,peer;
++    QcomGlinkChannel *remote;
++    uint32_t heads[4],mode,requests;
++    uint8_t fifo[2][2048],intents[4*128];
++    _Alignas(4096) uint8_t page[4096];
++} BoeLoop;
++int boe_loop_open(BoeLoop *);
++int boe_loop_call(BoeLoop *,const BoeInput *,BoeOutput *,unsigned);
+diff --git a/apps/boe-npu/make-model.py b/apps/boe-npu/make-model.py
+new file mode 100755
+index 0000000..df23ee1
+--- /dev/null
++++ b/apps/boe-npu/make-model.py
+@@ -0,0 +1,24 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: Core ML Model/FeatureTypes/CustomModel protocol buffer layout.
++# Tiny specification-v3 model. No toolchain, model weights or Apple files included.
++import sys
++from pathlib import Path
++
++def varint(x):
++    if x<0:raise ValueError('unsigned')
++    return (bytes([128|(x&127)])+varint(x>>7)) if x>=128 else bytes([x])
++def field(n,data):
++    if isinstance(data,int):return varint(n<<3)+varint(data)
++    if isinstance(data,str):data=data.encode()
++    return varint(n<<3|2)+varint(len(data))+data
++def feature(name,length):
++    array=field(1,varint(length))+field(2,0x20020) # packed shape, INT32
++    return field(1,name)+field(3,field(5,array))
++def model():
++    features=b''.join(field(1,feature(name,width)) for name,width in [('x',32),('w',1024),('bias',32)])
++    description=features+field(10,feature('y',32))
++    return field(1,3)+field(2,description)+field(555,field(10,'TB321FUDense29'))
++if __name__=='__main__':
++    if len(sys.argv)!=2:raise SystemExit('expected output .mlmodel')
++    Path(sys.argv[1]).write_bytes(model())
+diff --git a/package/npu/BoeTensor.h b/package/npu/BoeTensor.h
+new file mode 100644
+index 0000000..8643245
+--- /dev/null
++++ b/package/npu/BoeTensor.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: local BOE 0029 dense + ReLU model. Fixed-width, pointer-free little-endian ABI.
++ */
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++enum { BOE_N=32, BOE_ABI=0x293101u, BOE_SC=0x10100u, BOE_HVX=75, BOE_REFERENCE=1, BOE_LOOPBACK=2 };
++typedef struct {
++    uint32_t abi, ticket;
++    int8_t x[BOE_N];
++    int8_t w[BOE_N][BOE_N]; /* input major */
++    int32_t b[BOE_N];
++} BoeInput;
++typedef struct {
++    uint32_t abi,ticket,backend;
++    int32_t y[BOE_N];
++} BoeOutput;
++_Static_assert(sizeof(BoeInput)==1192 && sizeof(BoeOutput)==140,"wire layout");
++static inline int boe_valid(const BoeInput *in) {
++    if (!in || in->abi!=BOE_ABI || !in->ticket) return 0;
++    for (unsigned i=0;i<BOE_N;i++)
++        if (in->b[i]<-1048576 || in->b[i]>1048576) return 0;
++    return 1;
++}
++static inline int boe_reply(const BoeOutput *out,uint32_t ticket,uint32_t kind) {
++    if (!out || out->abi!=BOE_ABI || out->ticket!=ticket || !ticket || out->backend!=kind) return 0;
++    for (unsigned i=0;i<BOE_N;i++) if (out->y[i]<0 || out->y[i]>1572864) return 0;
++    return 1;
++}
++int boe_reference(const BoeInput *,BoeOutput *);
++int boe_vectors(const BoeInput *,BoeOutput *);
+diff --git a/package/npu/CdspBoard.cpp b/package/npu/CdspBoard.cpp
+new file mode 100644
+index 0000000..b018aad
+--- /dev/null
++++ b/package/npu/CdspBoard.cpp
+@@ -0,0 +1,475 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: .184 static DT and tests/npu/board.py, Tb710fuAdsp, Tb321fuVideo,
++// QcomRpmh, QcomSmem, QcomQmp and PadQualcommScm. On demand only.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <sys/errno.h>
++#include "CdspBoard.h"
++#include "../video/PadQualcommScm.h"
++extern "C" {
++#include "CdspPas.h"
++#include "CdspGate.h"
++#include "../video/Sm8550AppsSmmu.h"
++#include "QcomIrisMmu.h"
++IOLock *tb710fu_apps_smmu_lock(void);
++#include "QcomScm.h"
++#include "QcomRpmh.h"
++#include "QcomQmp.h"
++int tb710fu_fw_open_addon_path(const char *,void **,uint64_t *);
++int tb710fu_fw_read(void *,uint64_t,void *,size_t);
++void tb710fu_fw_close(void *);
++int tb710fu_adsp_is_ready(void);
++void native_tb321fu_rsc_lock(bool);
++uint32_t tb710fu_rpmh_irq_update(uintptr_t,uint32_t,uint32_t);
++boolean_t pmap_valid_page(ppnum_t);
++int boe_board_stage,boe_board_error,boe_board_frames;
++}
++namespace {
++struct Window {
++    IOMemoryMap *mm;
++    volatile uint8_t *p;
++    bool open(uint64_t phys,size_t n) {
++        auto *m=IODeviceMemory::withRange(phys,n);
++        mm=m?m->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
++        if (m) m->release();
++        p=mm?reinterpret_cast<volatile uint8_t *>(mm->getVirtualAddress()):nullptr;
++        return p!=nullptr;
++    }
++    void close() {if (mm) mm->release();mm=nullptr;p=nullptr;}
++    uint32_t get(unsigned off) const {return *reinterpret_cast<volatile uint32_t *>(p+off);}
++    void put(unsigned off,uint32_t v) const {
++        *reinterpret_cast<volatile uint32_t *>(p+off)=v;
++        __asm__ volatile("dsb sy" ::: "memory");
++    }
++};
++struct Owner {
++    BoeBoot boot;
++    BoePas pas;
++    BoeEdge edge;
++    BoeProcess process;
++    BoeUserDomain domain;
++    IOBufferMemoryDescriptor *slot;
++    uint32_t iova;
++    bool mapped;
++    IOService *service;
++    Window ram[2],sm,mutex,ipcc,aoss,rsc;
++    IOBufferMemoryDescriptor *meta[2];
++    QcomSmem smem;
++    QcomSmemPartition part;
++    QcomSmp2p smp;
++    QcomQmp qmp;
++    uint32_t addr[3],level[3];
++    bool voted,announced,poison,started;
++};
++Owner *dev;
++int gate;
++bool enter() {return __atomic_exchange_n(&gate,1,__ATOMIC_ACQUIRE)==0;}
++void leave() {__atomic_store_n(&gate,0,__ATOMIC_RELEASE);}
++void stage(int s) {__atomic_store_n(&boe_board_stage,s,__ATOMIC_RELEASE);}
++void ring(void *ptr,unsigned c,unsigned sig) {
++    static_cast<Owner *>(ptr)->ipcc.put(QCOM_IPCC_SEND,qcom_ipcc_id(c,sig));
++}
++void kick(void *ptr) {ring(ptr,0,0);}
++bool lock(Owner &d) {
++    for (unsigned i=0;i<1000;i++) {
++        d.mutex.put(0,1);
++        if (d.mutex.get(0)==1) return true;
++        IODelay(10);
++    }
++    return false;
++}
++void unlock(Owner &d) {d.mutex.put(0,0);}
++bool reserve(Owner &d,uint16_t id,unsigned size,volatile uint32_t **ptr) {
++    int rc=qcom_smem_alloc(&d.smem,&d.part,id,size);
++    uint32_t at=0,n=0;
++    if ((rc && rc!=QcomSmemExists) || qcom_smem_find(&d.smem,&d.part,id,&at,&n) ||
++        n!=size || (at&3)) return false;
++    if (ptr) *ptr=reinterpret_cast<volatile uint32_t *>(d.sm.p+at);
++    return true;
++}
++int readSlave(Owner &d) {
++    if (!d.smp.in) {
++        uint32_t at=0,n=0;
++        int rc=qcom_smem_find(&d.smem,&d.part,94,&at,&n);
++        if (rc==QcomSmemMissing) return 0;
++        if (rc || n<QCOM_SMP2P_ITEM_BYTES || (at&3)) return -1;
++        d.smp.in=reinterpret_cast<volatile uint32_t *>(d.sm.p+at);
++    }
++    if (qcom_smp2p_check_in(d.smp.in,0,5)) return -1;
++    int idx=qcom_smp2p_find_in(&d.smp,"slave-kernel");
++    return idx<0?0:(int)qcom_smp2p_in_value(&d.smp,idx);
++}
++bool prepareSmem(Owner &d) {
++    if (!lock(d)) return false;
++    volatile uint32_t *out=nullptr,*desc=nullptr;
++    bool ok=!boe_cdsp_partition(&d.smem,&d.part) && !readSlave(d) &&
++        reserve(d,432,QCOM_SMP2P_ITEM_BYTES,&out) && reserve(d,478,32,&desc) &&
++        reserve(d,479,0x4000,nullptr) && !desc[0] && !desc[1] && !desc[2] && !desc[3];
++    if (ok) {
++        qcom_smp2p_init_out(&d.smp,out,0,5);
++        ok=qcom_smp2p_add_entry(&d.smp,"master-kernel")==0;
++    }
++    unlock(d);
++    if (ok) ring(&d,6,2);
++    return ok;
++}
++bool loadState(Owner &d,bool on) {
++    // Reuse the already open ADSP/AOP mailbox. Never start a second handshake.
++    if (!tb710fu_adsp_is_ready()) return false;
++    constexpr unsigned checks[]={5,9,10,11,12}; for (unsigned word:checks) if (d.aoss.get(4*word)!=65535u) return false;
++    qcom_qmp_init(&d.qmp,reinterpret_cast<volatile uint32_t *>(d.aoss.p),0x400,kick,&d);
++    if (qcom_qmp_step(&d.qmp)!=QcomQmpOpen ||
++        qcom_qmp_send(&d.qmp,on?"{class: image, res: load_state, name: cdsp, val: on}":
++        "{class: image, res: load_state, name: cdsp, val: off}")!=QcomQmpSending) return false;
++    for (unsigned i=0;i<1000;i++) {
++        if (qcom_qmp_step(&d.qmp)==QcomQmpOpen) return true;
++        IOSleep(1);
++    }
++    d.poison=true;return false;
++}
++bool levels(Owner &d) {
++    // .184 cx/mx/nsp-uV-uA request the ARC level 384, not 384 microvolts.
++    constexpr size_t length=0x20000;
++    Window w={};
++    if (!w.open(0x81c60000,length)) return false;
++    auto *buf=static_cast<uint8_t *>(IOMallocData(length));
++    if (!buf) {w.close();return false;}
++    for (unsigned j=0;j<length;j+=4) {uint32_t n=w.get(j);__builtin_memcpy(buf+j,&n,4);}
++    w.close();
++    const char *names[3]={"cx.lvl","mx.lvl","nsp.lvl"};
++    bool ok=true;
++    for (unsigned i=0;i<3;i++) {
++        QcomRpmhResource r={};
++        if (qcom_cmd_db_find(buf,length,names[i],&r) || ((r.address>>16)&7)!=3 ||
++            qcom_rpmh_level_index(&r,384,&d.level[i]) || d.level[i]>=r.level_count ||
++            r.levels[d.level[i]]!=384) {ok=false;break;}
++        d.addr[i]=r.address;
++    }
++    IOFreeData(buf,length);
++    return ok && d.addr[0]!=d.addr[1] && d.addr[1]!=d.addr[2] && d.addr[0]!=d.addr[2];
++}
++bool vote(Owner &d,bool acquire) {
++    // Use the existing shared RSC lock and the same polled TCS as the VPU.
++    // CX/MX are also the GPU's 0x180 requests. Never vote them down.
++    Window &w=d.rsc;
++    if (w.get(0)!=0x30200 || w.get(12)!=0x800c8104) return false;
++    auto l=qcom_rsc_layout(w.get(0));
++    constexpr unsigned base=0xd00,id=2,bit=1u<<id;
++    const unsigned own=base+id*l.tcs_stride;
++    unsigned zero=0,count=acquire?3:1;
++    QcomRpmhWrite ops[24];
++    unsigned n=qcom_rpmh_active_request(&l,id,acquire?d.addr:d.addr+2,acquire?d.level:&zero,count,ops,24);
++    if (!n) return false;
++    native_tb321fu_rsc_lock(true);
++    unsigned wait=w.get(own+l.wait_for_cmpl);
++    bool ok=false;
++    if (wait!=UINT32_MAX && !(w.get(base+l.irq_status)&bit) && w.get(own+l.status)==1 &&
++        !w.get(own+l.control) && !w.get(own+l.cmd_enable)) {
++        uintptr_t bank=reinterpret_cast<uintptr_t>(w.p+base);
++        uint32_t irq=tb710fu_rpmh_irq_update(bank,bit,bit);
++        if (irq!=UINT32_MAX) {
++            for (unsigned i=0;i<n;i++) w.put(base+ops[i].offset,ops[i].value);
++            for (unsigned i=0;i<2000;i++) {
++                if ((w.get(base+l.irq_status)&bit) && w.get(own+l.status)==1) {ok=true;break;}
++                IODelay(10);
++            }
++            for (unsigned i=0;i<count && ok;i++) ok=(w.get(own+0x40+i*l.cmd_stride)&0x10100)==0x10100;
++            if (w.get(own+l.status)==1) {
++                w.put(own+l.control,1u<<16);
++                n=qcom_rpmh_finish(&l,id,ops,24);
++                for (unsigned i=0;i<n;i++) w.put(base+ops[i].offset,ops[i].value);
++                w.put(own+l.wait_for_cmpl,wait);
++            } else ok=false;
++            if (tb710fu_rpmh_irq_update(bank,bit,irq)==UINT32_MAX) ok=false;
++            if (!ok) d.poison=true;
++        }
++    }
++    native_tb321fu_rsc_lock(false);
++    return ok;
++}
++void release(void *ptr) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (d.pas.initialized || d.pas.uncertain || d.poison) {d.poison=true;return;}
++    if (d.announced && !loadState(d,false)) {d.poison=true;return;}
++    d.announced=false;
++    if (d.voted && !vote(d,false)) {d.poison=true;return;}
++    d.voted=false;
++    for (unsigned i=0;i<2;i++) {
++        if (d.meta[i]) {d.meta[i]->complete();d.meta[i]->release();d.meta[i]=nullptr;}
++        d.ram[i].close();
++    }
++    d.sm.close();d.ipcc.close();d.mutex.close();d.aoss.close();d.rsc.close();
++}
++bool available() {
++    // See Tb321fuVideo. Reject pages currently owned by XNU, even if the
++    // vendor device tree marked the original regions no-map.
++    for (unsigned i=0;i<2;i++) {
++        for (uint64_t a=boe_pas_base(i);a<boe_pas_base(i)+boe_pas_size(i);a+=PAGE_SIZE)
++            if (pmap_valid_page(static_cast<ppnum_t>(a>>PAGE_SHIFT))) return false;
++    }
++    return true;
++}
++int acquire(void *ptr) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (!tb710fu_adsp_is_ready() || !available()) return -1;
++    stage(2);
++    if (!d.sm.open(0x81d00000,0x200000) || !d.mutex.open(0x1f43000,4096) ||
++        !d.ipcc.open(0x406000,4096) || !d.aoss.open(0xc300000,4096) ||
++        !d.rsc.open(0x17a20000,0x10000) || !levels(d)) goto fail;
++    d.smem={d.sm.p,0x200000};
++    for (unsigned i=0;i<2;i++) {
++        if (!d.ram[i].open(boe_pas_base(i),boe_pas_size(i))) goto fail;
++        const auto result=padScmCall(qcom_scm_fn(QCOM_SCM_SVC_PIL,QCOM_SCM_PAS_IS_SUPPORTED),
++                          qcom_scm_args(1,0,0,0),i?18:37);
++        if (result.transport || result.result!=1) goto fail;
++    }
++    if (!prepareSmem(d)) goto fail;
++    stage(3);
++    if (!loadState(d,true)) goto fail;
++    d.announced=true;
++    if (!vote(d,true)) goto fail;
++    d.voted=true;
++    return 0;
++fail:
++    release(ptr);return -1;
++}
++int prepare(void *ptr,unsigned i,const uint8_t *buf,size_t n,uint64_t *pa) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (i>=2 || d.meta[i] || !d.voted) return -1;
++    auto *m=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
++        n,0xfffffffffffff000ull);
++    if (!m) return -1;
++    if (m->prepare()!=kIOReturnSuccess) {m->release();return -1;}
++    d.meta[i]=m;
++    IOByteCount len=0;
++    *pa=m->getPhysicalSegment(0,&len,kIOMemoryMapperNone);
++    if (len<n || !m->getBytesNoCopy()) return -1;
++    __builtin_memcpy(m->getBytesNoCopy(),buf,n);
++    return m->performOperation(kIOMemoryIncoherentIOFlush,0,n)==kIOReturnSuccess?0:-1;
++}
++int command(void *ptr,uint32_t cmd,uint32_t args,uint64_t pas,uint64_t arg1,uint64_t arg2) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (!d.voted || !d.announced || (pas!=18 && pas!=37)) return -1;
++    __asm__ volatile("dsb sy" ::: "memory");
++    auto r=padScmCall(qcom_scm_fn(QCOM_SCM_SVC_PIL,cmd),args,pas,arg1,arg2);
++    return r.transport?-1:r.result?1:0;
++}
++int authenticate(void *ptr,unsigned i,const uint8_t *meta,size_t n,uint64_t span) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    stage(4+i);
++    return boe_pas_auth(&d.pas,i,meta,n,span);
++}
++int writeSegment(void *ptr,unsigned i,size_t offset,const uint8_t *src,size_t bytes,size_t zero) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (i>=2 || !(d.pas.initialized&(1u<<i)) || (d.pas.started&(1u<<i))) return -1;
++    return boe_pas_copy(d.ram[i].p,i,offset,src,bytes,zero);
++}
++int start(void *ptr,unsigned i) {
++    return boe_pas_start(&static_cast<Owner *>(ptr)->pas,i);
++}
++int ready(void *ptr,unsigned ms) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    stage(6);
++    for (unsigned t=0;t<ms;t++) {
++        if (!lock(d)) return -1;
++        int flags=readSlave(d);
++        unlock(d);
++        if (flags<0 || (flags&9)) return -1;
++        if (d.smp.in) {
++            uint32_t value=0,changed=0;
++            if (qcom_smp2p_service(&d.smp,"slave-kernel",&value,&changed)) ring(&d,6,2);
++            if (value&9) return -1;
++            if ((flags&2) && (value&2)) {d.started=true;return 0;}
++        }
++        IOSleep(1);
++    }
++    return -1;
++}
++int stop(void *ptr,unsigned i) {
++    Owner &d=*static_cast<Owner *>(ptr);
++    if (i==BOE_CDSP && d.started && d.smp.out) {
++        if (qcom_smp2p_update(&d.smp,0,1,1)) ring(&d,6,2);
++        for (unsigned k=0;k<300;k++) {
++            if (readSlave(d)&9) break;
++            IOSleep(1);
++        }
++    }
++    int rc=boe_pas_stop(&d.pas,i);
++    if (!rc && i==BOE_CDSP) d.started=false;
++    return rc;
++}
++int launch(Owner &d,bool activate) {
++    const char *file[2]={"boe29/cdsp_dtb.mbn","boe29/cdsp.mbn"};
++    const size_t sizes[2]={36664,5947816};
++    uint8_t *data[2]={};
++    BoeBlob images[2]={};
++    int rc=0;
++    for (unsigned i=0;i<2;i++) {
++        void *h=nullptr;uint64_t n=0;
++        int err=tb710fu_fw_open_addon_path(file[i],&h,&n);
++        if (err || !h) {rc=ENOENT;break;}
++        if (n==sizes[i]) data[i]=static_cast<uint8_t *>(IOMallocData(n));
++        if (!data[i] || tb710fu_fw_read(h,0,data[i],n)) rc=EIO;
++        tb710fu_fw_close(h);
++        images[i]={data[i],sizes[i]};
++        if (rc || boe_cdsp_plan(&d.boot.plan[i],i,images[i])) {rc=EINVAL;break;}
++    }
++    if (!rc && !available()) rc=EBUSY;
++    if (!rc) {
++        stage(1);
++        if (activate) {
++            d.pas={&d,prepare,command,0,0,0};
++            BoeBootOps ops={&d,acquire,authenticate,writeSegment,start,ready,stop,release};
++            if (boe_cdsp_start(&d.boot,&ops,images)) rc=EIO;
++            else stage(7);
++        }
++    }
++    for (unsigned i=0;i<2;i++) if (data[i]) IOFreeData(data[i],sizes[i]);
++    return rc;
++}
++bool valid(const BoeUserDomain &p) {
++    return p.pinned && p.pinned(p.ctx)==1 && p.mmu && p.route && p.mmu->programmed &&
++        !p.mmu->poisoned && p.route->routed && p.route->bank==p.mmu->bank &&
++        boe_cdsp_sids(p.cb,p.route->sids,p.route->count);
++}
++int pinned(void *ptr) {
++    auto &d=*static_cast<Owner *>(ptr);
++    return d.started && !d.poison && d.mapped && d.slot && valid(d.domain);
++}
++int syncPage(void *ptr,int toDevice) {
++    auto &d=*static_cast<Owner *>(ptr);
++    if (!pinned(ptr)) return -1;
++    const IOOptionBits op=toDevice?kIOMemoryIncoherentIOStore:kIOMemoryIncoherentIOFlush;
++    return d.slot->performOperation(op,0,BOE_PAGE)==kIOReturnSuccess?0:-1;
++}
++// Reuse the 0028 translation library, never its live VPU domain. XNU owns
++// the allocation. Only the initial 4 KiB is visible to the remote process.
++bool mapSlot(Owner &d) {
++    auto &p=d.domain;
++    auto *l=tb710fu_apps_smmu_lock();
++    if (!l || d.slot || d.mapped || !valid(p)) return false;
++    IOBufferMemoryDescriptor *slot=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
++        PAGE_SIZE,0xffffffffffffc000ull);
++    if (!slot) return false;
++    if (slot->prepare()!=kIOReturnSuccess) {slot->release();return false;}
++    d.slot=slot;
++    IOByteCount n=0;
++    qcom_iris_segment segment={slot->getPhysicalSegment(0,&n,kIOMemoryMapperNone),BOE_PAGE};
++    void *va=slot->getBytesNoCopy();
++    if (n<PAGE_SIZE || !segment.physical || !va || ((segment.physical|(uintptr_t)va)&4095)) return false;
++    __builtin_memset(va,0,PAGE_SIZE);
++    if (slot->performOperation(kIOMemoryIncoherentIOFlush,0,PAGE_SIZE)!=kIOReturnSuccess) return false;
++    IOLockLock(l);
++    d.mapped=!qcom_iris_mmu_map(p.mmu,&segment,1,BOE_PAGE,&d.iova);
++    IOLockUnlock(l);
++    return d.mapped && boe_cdsp_route((uint64_t(p.cb)<<32)|d.iova) && pinned(&d);
++}
++bool unmapSlot(Owner &d) {
++    if (!d.slot) return true;
++    if (d.domain.mmu->poisoned) return false;
++    if (d.mapped) {
++        auto *l=tb710fu_apps_smmu_lock();
++        if (!l) return false;
++        IOLockLock(l);
++        int rc=qcom_iris_mmu_unmap(d.domain.mmu,d.iova,BOE_PAGE);
++        IOLockUnlock(l);
++        if (rc || d.domain.mmu->poisoned) return false;
++        d.mapped=false;
++    }
++    if (auto *v=d.slot->getBytesNoCopy()) __builtin_memset(v,0,PAGE_SIZE);
++    d.slot->complete();d.slot->release();d.slot=nullptr;
++    return true;
++}
++int closeOwner(Owner &d) {
++    if (d.service) {boe_cdsp_withdraw(d.service);d.service=nullptr;}
++    if (d.poison) return EIO;
++    // Never release a remotely writable slot on a timeout. A successful
++    // shutdown of the entire domain fences even an unresponsive peer.
++    if (boe_cdsp_stop(&d.boot) || d.poison) return EIO;
++    if (!unmapSlot(d) || (d.domain.close && d.domain.close(d.domain.ctx))) {d.poison=true;return EIO;}
++    d.domain={};
++    return 0;
++}
++} // namespace
++extern "C" void boe_cdsp_count_reply(void) {
++    __atomic_fetch_add(&boe_board_frames,1,__ATOMIC_RELAXED);
++}
++// Called with gate held. No process, handle or DMA inputs from userspace.
++extern "C" int boe_board_bind(void);
++extern "C" int boe_board_request(int value) {
++    if (value!=29 && (value<1 || value>4)) return EINVAL;
++    if (!enter()) return EBUSY;
++    int rc=0;
++    int prior=__atomic_load_n(&boe_board_stage,__ATOMIC_ACQUIRE);
++    if (!boe_cdsp_permitted(prior,value)) rc=EPERM;
++    else if (value==29) stage(29);
++    else if (value==4) rc=boe_board_bind();
++    else if (value==3) {
++        if (dev) rc=closeOwner(*dev);
++        if (!rc) stage(0);
++    } else if (dev) rc=EBUSY;
++    else {
++        stage(0); // consume a previous arm even if allocation fails
++        dev=static_cast<Owner *>(IOMallocZero(sizeof(Owner)));
++        if (dev) rc=launch(*dev,value==2);else rc=ENOMEM;
++        if (rc) stage(-1);
++    }
++    if (dev && !dev->boot.acquired && !dev->poison && !dev->domain.close) {
++        IOFree(dev,sizeof(Owner));dev=nullptr;
++    }
++    if (dev && (dev->poison || dev->pas.uncertain || (value==3 && rc))) stage(-2);
++    __atomic_store_n(&boe_board_error,rc,__ATOMIC_RELEASE);
++    leave();return rc;
++}
++// The owner retains the lease even if loading or the known answers fail.
++static void delaySlot(void *) {IOSleep(1);}
++extern "C" int boe_board_bind(void) {
++    auto *provider=IOService::getResourceService();
++    int result=ENXIO;
++    if (provider && dev && dev->boot.ready && dev->started && !dev->poison && !dev->domain.close && !dev->service) {
++        auto &d=*dev;
++        auto *p=&d.domain;
++        stage(8);
++        int rc=(!boe_domain_prepare(*p) && mapSlot(d))?BOE_WAIT:BOE_IO;
++        auto *page=d.slot?static_cast<uint8_t *>(d.slot->getBytesNoCopy()):nullptr;
++        const BoePort port={nullptr,5,0,p->client,BOE_HVX,(uint64_t(p->cb)<<32)|d.iova,page,&d,syncPage};
++        const BoeLease lease={&d,pinned,ring};
++        for (unsigned n=0;n<500 && rc==BOE_WAIT;n++) {
++            if (!lock(d)) {rc=BOE_DOWN;break;}
++            rc=boe_cdsp_connect(&d.edge,&d.smem,&d.boot,&lease,&port);
++            unlock(d);
++            if (rc==BOE_WAIT) IOSleep(1);
++        }
++        if (rc==BOE_OK) {
++            stage(9);
++            for (unsigned i=0;i<1000;i++) {
++                rc=boe_cdsp_pump(&d.edge);
++                if (rc!=BOE_WAIT) break;
++                IOSleep(1);
++            }
++            if (!rc) {
++                stage(10);
++                rc=boe_cdsp_create(&d.edge,&d.process,&p->files,delaySlot,nullptr);
++            }
++            if (!rc) {
++                stage(11);
++                rc=boe_cdsp_open(&d.edge,delaySlot,nullptr);
++            }
++            if (!rc && d.process.reads) {
++                stage(12);
++                if (!boe_cdsp_challenge(&d.edge,delaySlot,nullptr))
++                    d.service=boe_cdsp_publish(provider,&d.edge);
++            }
++        }
++        if (d.service) {stage(13);result=0;}
++        else {d.edge.wire.retired=1;stage(-__atomic_load_n(&boe_board_stage,__ATOMIC_ACQUIRE));result=EIO;}
++    }
++    return result;
++}
+diff --git a/package/npu/CdspBoard.h b/package/npu/CdspBoard.h
+new file mode 100644
+index 0000000..d2f0b50
+--- /dev/null
++++ b/package/npu/CdspBoard.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: local TB321FU kernel owner, CdspEdge and CdspFirmware.
++ * Internal XNU interface only. Do not accept a remote handle from userspace.
++ */
++#pragma once
++#include "CdspService.h"
++extern "C" {
++#include "CdspProcess.h"
++}
++struct qcom_iris_mmu;
++struct sm8550_apps_smmu_domain;
++/* Private, already programmed domain for the original .184 process.
++ * No sharing with the video engine. This lease is serialized until close.
++ * bind returns EIO if ownership transferred but publication failed. Caller
++ * must not unmap on EIO or success. Board shutdown fences all remote writes. */
++struct BoeUserDomain {
++    void *ctx;
++    int (*pinned)(void *);
++    int (*close)(void *);
++    uint32_t client,cb;
++    qcom_iris_mmu *mmu;
++    const sm8550_apps_smmu_domain *route;
++    BoeFiles files;
++};
++int boe_domain_prepare(BoeUserDomain &);
++extern "C" int boe_board_request(int);
++extern "C" void boe_cdsp_count_reply(void);
+diff --git a/package/npu/CdspControl.c b/package/npu/CdspControl.c
+new file mode 100644
+index 0000000..9d31676
+--- /dev/null
++++ b/package/npu/CdspControl.c
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: Tb321fuExtras and Tb321fuVideoFile. No startup writes or automatic requests.
++ * 1 = image/layout inspection, 2 = signed CDSP start, 3 = release, 4 = load and prove.
++ * 29 = arm only after inspection. The owner consumes this once.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/kauth.h>
++#include <sys/sysctl.h>
++int boe_board_request(int);
++extern int boe_board_stage;
++extern int boe_board_error;
++extern int boe_board_frames;
++static int boe_control SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++    int value=__atomic_load_n(&boe_board_stage,__ATOMIC_ACQUIRE),changed=0;
++    int rc=sysctl_io_number(req,value,sizeof(value),&value,&changed);
++    if (rc || !changed) return rc;
++    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
++    return boe_board_request(value);
++}
++SYSCTL_PROC(_kern, OID_AUTO, tb321fu_cdsp, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, 0,0,boe_control,"I","CDSP");
++SYSCTL_INT(_kern, OID_AUTO, tb321fu_cdsp_error, CTLFLAG_RD|CTLFLAG_LOCKED, &boe_board_error,0,"CDSP error");
++SYSCTL_INT(_kern, OID_AUTO, tb321fu_cdsp_replies, CTLFLAG_RD|CTLFLAG_LOCKED, &boe_board_frames,0,"CDSP validated replies");
+diff --git a/package/npu/CdspDomain.cpp b/package/npu/CdspDomain.cpp
+new file mode 100644
+index 0000000..e42d541
+--- /dev/null
++++ b/package/npu/CdspDomain.cpp
+@@ -0,0 +1,276 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: package/video/Tb321fuVideo.cpp window, SMMU table pages and kit
++// adapters (adapted); tests/npu/board.py .184 stream tuples and CdspProcess.
++// Dedicated CDSP domain. All its resources stay pinned until PAS fences the DSP.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IODeviceMemory.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/task.h>
++#include <sys/errno.h>
++#include "CdspBoard.h"
++extern "C" {
++#include "../video/Sm8550AppsSmmu.h"
++#include "QcomIrisMmu.h"
++IOLock *tb710fu_apps_smmu_lock(void);
++int tb710fu_fw_open_addon_path(const char *,void **,uint64_t *);
++int tb710fu_fw_read(void *,uint64_t,void *,size_t);
++void tb710fu_fw_close(void *);
++}
++namespace {
++struct Window { IOMemoryMap *map; volatile uint8_t *va; uint64_t size; };
++bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache)
++{
++    IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
++    w.map = memory ? memory->map(kIOMapAnywhere | cache) : nullptr;
++    if (memory) memory->release();
++    w.va = w.map ? reinterpret_cast<volatile uint8_t *>(w.map->getVirtualAddress()) : nullptr;
++    w.size = size;
++    return w.va != nullptr;
++}
++void unmap(Window &w) { if (w.map) w.map->release(); w = {}; }
++void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
++// Single plain loads and stores: the hypervisor emulates some of these pages and takes no other kind.
++uint32_t rd(const Window &w, uint64_t at)
++{
++    uint32_t value;
++    __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(value) : "r"(w.va + at) : "memory");
++    return value;
++}
++void wr(const Window &w, uint64_t at, uint32_t value)
++{
++    __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(value), "r"(w.va + at) : "memory");
++}
++void cleanToPoc(const volatile void *start, size_t length)
++{
++    uint64_t ctr;
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    const uintptr_t line = static_cast<uintptr_t>(4) << ((ctr >> 16) & 15);
++    for (uintptr_t a = reinterpret_cast<uintptr_t>(start) & ~(line - 1);
++         a < reinterpret_cast<uintptr_t>(start) + length; a += line)
++        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++    barrier();
++}
++
++struct TablePages {
++    struct Page { uint64_t physical; volatile uint64_t *mapping; IOBufferMemoryDescriptor *memory; };
++    Page *pages;
++    size_t count, capacity;
++    uint64_t limit;
++    ArmSmmu4KTablePages provider;
++    size_t lowerBound(uint64_t physical) const
++    {
++        size_t lo = 0, hi = count;
++        while (lo < hi) {
++            const size_t mid = lo + (hi - lo) / 2;
++            if (pages[mid].physical < physical) lo = mid + 1;
++            else hi = mid;
++        }
++        return lo;
++    }
++    static int allocate(void *cookie, uint64_t *physical, volatile uint64_t **mapping)
++    {
++        auto *self = static_cast<TablePages *>(cookie);
++        if (self->count == self->capacity) {
++            const size_t grown = self->capacity ? self->capacity * 2 : 16;
++            Page *bigger = IONewData(Page, grown);
++            if (!bigger) return -ENOMEM;
++            if (self->count) memcpy(bigger, self->pages, sizeof(Page) * self->count);
++            if (self->pages) IODeleteData(self->pages, Page, self->capacity);
++            self->pages = bigger;
++            self->capacity = grown;
++        }
++        IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
++            4096, (self->limit - 1) & ~UINT64_C(4095));
++        if (!page || page->prepare() != kIOReturnSuccess) { if (page) page->release(); return -ENOMEM; }
++        IOByteCount length = 0;
++        const uint64_t at = page->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
++        void *virt = page->getBytesNoCopy();
++        if (!at || (at & 4095) || length < 4096 || !virt) {
++            page->complete(); page->release(); return -ENOMEM;
++        }
++        bzero(virt, 4096);
++        cleanToPoc(virt, 4096);
++        const size_t i = self->lowerBound(at);
++        memmove(self->pages + i + 1, self->pages + i, sizeof(Page) * (self->count - i));
++        self->pages[i] = {at, static_cast<volatile uint64_t *>(virt), page};
++        ++self->count;
++        *physical = at;
++        *mapping = static_cast<volatile uint64_t *>(virt);
++        return 0;
++    }
++    static volatile uint64_t *find(void *cookie, uint64_t physical)
++    {
++        auto *self = static_cast<TablePages *>(cookie);
++        const size_t i = self->lowerBound(physical);
++        return i < self->count && self->pages[i].physical == physical ? self->pages[i].mapping : nullptr;
++    }
++    static int overlaps(void *cookie, uint64_t physical, uint64_t bytes)
++    {
++        auto *self = static_cast<TablePages *>(cookie);
++        if (!bytes || !self->count) return 0;
++        const size_t i = self->lowerBound(physical > 4095 ? physical - 4095 : 0);
++        return i < self->count && self->pages[i].physical < physical + bytes;
++    }
++};
++
++int publishTable(void *, volatile uint64_t *page, size_t bytes) { cleanToPoc(page, bytes); return 0; }
++
++struct Domain;
++struct Buffer {
++    IOBufferMemoryDescriptor *mem;
++    uint32_t len,at;
++    bool allocate(uint32_t bytes,const char *file,unsigned fileLength) {
++        len=bytes;
++        auto *m=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++            (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
++            (bytes+PAGE_SIZE-1)&~(PAGE_SIZE-1),0xffffffffffffc000ull);
++        if (!m) return false;
++        if (m->prepare()!=kIOReturnSuccess) {m->release();return false;}
++        mem=m;
++        auto *dest=m->getBytesNoCopy();
++        if (!dest || ((uintptr_t)dest&4095) || fileLength>bytes) return false;
++        __builtin_memset(dest,0,m->getLength());
++        if (file) {
++            void *h=nullptr;uint64_t size=0;
++            if (tb710fu_fw_open_addon_path(file,&h,&size) || !h) return false;
++            bool ok=size==fileLength && !tb710fu_fw_read(h,0,dest,size);
++            tb710fu_fw_close(h);
++            if (!ok) return false;
++        }
++        return m->performOperation(kIOMemoryIncoherentIOFlush,0,bytes)==kIOReturnSuccess;
++    }
++    bool attach(qcom_iris_mmu &mmu) {
++        IOByteCount n=0;
++        qcom_iris_segment seg={mem->getPhysicalSegment(0,&n,kIOMemoryMapperNone),len};
++        return n>=len && seg.physical && !(seg.physical&4095) &&
++            !qcom_iris_mmu_map(&mmu,&seg,1,4096,&at) && at>=0x10000000;
++    }
++    void release() {
++        if (!mem) return;
++        if (auto *ptr=mem->getBytesNoCopy()) __builtin_memset(ptr,0,mem->getLength());
++        mem->complete();mem->release();mem=nullptr;
++    }
++};
++struct Domain {
++    Window smmu;
++    TablePages tables;
++    sm8550_apps_smmu_domain route;
++    qcom_iris_mmu mmu;
++    Buffer shell,heap,mail;
++    uint8_t skel[BOE_SKEL_BYTES];
++    bool fault;
++};
++uint32_t smmuRead(void *cookie, uint32_t offset) { return rd(static_cast<Domain *>(cookie)->smmu, offset); }
++void smmuWrite(void *cookie, uint32_t offset, uint32_t value) { wr(static_cast<Domain *>(cookie)->smmu, offset, value); }
++int kitRead32(void *cookie, size_t at, uint32_t *value) { if (at + 4 > static_cast<Domain *>(cookie)->smmu.size) return 1; *value = rd(static_cast<Domain *>(cookie)->smmu, at); return 0; }
++int kitRead64(void *cookie, size_t at, uint64_t *value)
++{
++    if (at + 8 > static_cast<Domain *>(cookie)->smmu.size || (at & 7)) return 1;
++    const uint32_t lo = rd(static_cast<Domain *>(cookie)->smmu, at);
++    const uint32_t hi = rd(static_cast<Domain *>(cookie)->smmu, at + 4);
++    *value = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
++    return 0;
++}
++int kitWrite32(void *cookie, size_t at, uint32_t value) { if (at + 4 > static_cast<Domain *>(cookie)->smmu.size) return 1; wr(static_cast<Domain *>(cookie)->smmu, at, value); return 0; }
++int kitWrite64(void *cookie, size_t at, uint64_t value)
++{
++    if (at + 8 > static_cast<Domain *>(cookie)->smmu.size || (at & 7)) return 1;
++    wr(static_cast<Domain *>(cookie)->smmu, at, static_cast<uint32_t>(value));
++    wr(static_cast<Domain *>(cookie)->smmu, at + 4, static_cast<uint32_t>(value >> 32));
++    return 0;
++}
++int kitBarrier(void *) { barrier(); return 0; }
++
++void *allocate(void *,size_t bytes) {return IOMallocData(bytes);}
++void release(void *,void *memory,size_t bytes) {IOFreeData(memory,bytes);}
++int alive(void *ctx) {
++    Domain &d=*static_cast<Domain *>(ctx);
++    return !d.fault && d.route.routed && d.mmu.programmed && !d.mmu.poisoned;
++}
++int syncMail(void *ptr,int toDevice) {
++    auto *d=static_cast<Domain *>(ptr);
++    if (!alive(ptr)) return -1;
++    auto op=toDevice?kIOMemoryIncoherentIOStore:kIOMemoryIncoherentIOFlush;
++    return d->mail.mem->performOperation(op,0,BOE_MAIL_BYTES)==kIOReturnSuccess?0:-1;
++}
++bool matches(Domain &d,bool active) {
++    for (unsigned i=0;i<d.route.count;i++) {
++        unsigned slot=d.route.slots[i];
++        if (smmuRead(&d,0x800+4*slot)!=(active?(0x80000000u|d.route.sids[i]):0u) ||
++            smmuRead(&d,0xc00+4*slot)!=(active?d.route.bank:0x20000u)) return false;
++    }
++    return true;
++}
++int closeDomain(void *ctx) {
++    Domain &d=*static_cast<Domain *>(ctx);
++    auto *l=tb710fu_apps_smmu_lock();
++    if (!l || d.fault || d.mmu.poisoned) return EIO;
++    IOLockLock(l);
++    if (d.route.routed) {
++        if (!matches(d,true)) d.fault=true;
++        else {
++            const sm8550_apps_smmu_io io={ctx,smmuRead,smmuWrite};
++            sm8550_apps_smmu_unroute(&io,&d.route);
++            if (!matches(d,false)) d.fault=true;
++        }
++    }
++    if (!d.fault && d.mmu.programmed && qcom_iris_mmu_disable(&d.mmu)) d.fault=true;
++    IOLockUnlock(l);
++    if (d.fault) return EIO;
++    qcom_iris_mmu_free(&d.mmu);
++    auto &t=d.tables;
++    for (size_t i=0;i<t.count;i++) {
++        auto *m=t.pages[i].memory;m->complete();m->release();
++    }
++    if (t.pages) IODeleteData(t.pages,TablePages::Page,t.capacity);
++    d.heap.release();d.mail.release();d.shell.release();
++    unmap(d.smmu);IOFree(ctx,sizeof(Domain));return 0;
++}
++bool route(Domain &d,unsigned cb) {
++    const uint16_t sids[]={uint16_t(0x1960+cb),uint16_t(0xc00+cb),uint16_t(0xc20+cb),uint16_t(0x19c0+cb)};
++    const sm8550_apps_smmu_io io={&d,smmuRead,smmuWrite};
++    if (!boe_cdsp_sids(cb,sids,4) || sm8550_apps_smmu_pick(&io,sids,4,&d.route)) return false;
++    static const uint8_t width[]={32,36,40,42,44,48};
++    const unsigned code=(d.route.id2>>4)&15;
++    if (code>=6) return false;
++    auto &t=d.tables;
++    t.limit=UINT64_C(1)<<width[code];
++    t.provider={&t,TablePages::allocate,TablePages::find,TablePages::overlaps};
++    const qcom_iris_mmu_memory memory={nullptr,allocate,release};
++    const ArmSmmu4KLiveVisibility visibility={nullptr,publishTable};
++    const ArmSmmu4KIo kit={&d,(size_t)SM8550_APPS_SMMU_SIZE,kitRead32,kitRead64,kitWrite32,kitWrite64,kitBarrier};
++    if (qcom_iris_mmu_prepare(&d.mmu,&memory,&t.provider,&visibility,width[code]) ||
++        qcom_iris_mmu_program(&d.mmu,&kit,d.route.bank,d.route.asid,1000) ||
++        !d.shell.attach(d.mmu) || !d.heap.attach(d.mmu) || !d.mail.attach(d.mmu)) return false;
++    if (sm8550_apps_smmu_route(&io,&d.route)) {d.fault=!matches(d,false);return false;}
++    return matches(d,true);
++}
++} // namespace
++int boe_domain_prepare(BoeUserDomain &p) {
++    if (p.ctx) return EBUSY;
++    auto *l=tb710fu_apps_smmu_lock();
++    if (!l) return ENXIO;
++    auto *d=static_cast<Domain *>(IOMallocZero(sizeof(Domain)));
++    if (!d) return ENOMEM;
++    p.ctx=d;p.pinned=alive;p.close=closeDomain;p.mmu=&d->mmu;p.route=&d->route;
++    // Private logical client id, unrelated to any userland PID. Use one
++    // .184 compute stream set only. Existing routes cause a refusal.
++    p.cb=2;p.client=0x2902;
++    void *h=nullptr;uint64_t n=0;
++    if (tb710fu_fw_open_addon_path("boe29/libboe_dense_skel.so",&h,&n) || !h) return ENOENT;
++    bool ok=n==sizeof d->skel && !tb710fu_fw_read(h,0,d->skel,n);
++    tb710fu_fw_close(h);
++    if (!ok || !d->shell.allocate(BOE_SHELL_MAP,"boe29/fastrpc_shell_3",BOE_SHELL_BYTES) ||
++        !d->heap.allocate(BOE_HEAP_BYTES,nullptr,0) || !d->mail.allocate(BOE_MAIL_BYTES,nullptr,0) ||
++        !mapWindow(d->smmu,SM8550_APPS_SMMU_BASE,SM8550_APPS_SMMU_SIZE,kIOMapInhibitCache)) return EIO;
++    IOLockLock(l);
++    ok=route(*d,p.cb);
++    IOLockUnlock(l);
++    if (!ok) return EIO;
++    uint64_t tag=uint64_t(p.cb)<<32;
++    p.files={tag|d->mail.at,tag|d->shell.at,tag|d->heap.at,
++        static_cast<uint8_t *>(d->mail.mem->getBytesNoCopy()),d->skel,d,syncMail};
++    return 0;
++}
+diff --git a/package/npu/CdspEdge.c b/package/npu/CdspEdge.c
+new file mode 100644
+index 0000000..53b883d
+--- /dev/null
++++ b/package/npu/CdspEdge.c
+@@ -0,0 +1,114 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: .184 qcom,smp2p-cdsp (94 in, 432 out, pid 5) and its slave-kernel
++ * interrupts-extended (fatal 0, ready 1, handover 2, stop-ack 3).
++ * GLINK 478/479/480 layout from Tb710fuAdsp and qcom_glink_smem.
++ * All accesses are to the private APPS/CDSP partition, never the audio bus.
++ */
++#include "CdspEdge.h"
++enum { IN,OUT,DESC,TX,RX,ITEMS };
++typedef struct {uint32_t pos,len;} Slice;
++static int state(const BoeEdgeView *v) {
++    if (!v || !v->in || !v->out || !v->desc || !v->tx || !v->rx ||
++        qcom_smp2p_check_in(v->in,0,5) || qcom_smp2p_check_in(v->out,5,0)) return BOE_DOWN;
++    QcomSmp2p a={.in=v->in},b={.in=v->out};
++    int slave=qcom_smp2p_find_in(&a,"slave-kernel"),master=qcom_smp2p_find_in(&b,"master-kernel");
++    if (slave<0 || master<0) return BOE_WAIT;
++    uint32_t flags=qcom_smp2p_in_value(&a,slave);
++    if ((flags&9) || (qcom_smp2p_in_value(&b,master)&1)) return BOE_DOWN;
++    for (unsigned i=0;i<4;i++) {
++        uint32_t x=v->desc[i];
++        if ((x&7) || x>=(i<2?v->txBytes:v->rxBytes)) return BOE_INVALID;
++    }
++    return (flags&2)?BOE_OK:BOE_WAIT;
++}
++int boe_cdsp_partition(const QcomSmem *m,QcomSmemPartition *out) {
++    QcomSmemPartition p;
++    if (!m || !m->base || !out || m->size<4096 || ((uintptr_t)m->base&3) || qcom_smem_partition(m,0,5,&p)) return BOE_DOWN;
++    /* Refuse aliasing TOC entries, even if a second entry names another processor.
++     * QcomSmem.c validates the table header and count before returning a partition. */
++    uint32_t toc=m->size-4096,n=qcom_smem_read32(m,toc+8),matches=0;
++    if (n>(4096-32)/48) return BOE_INVALID;
++    for (uint32_t i=0;i<n;i++) {
++        uint32_t e=toc+32+i*48,at=qcom_smem_read32(m,e),len=qcom_smem_read32(m,e+4);
++        if (!len || !at) continue;
++        uint32_t ids=qcom_smem_read32(m,e+12);
++        if (at==p.offset && len==p.size && (ids==5 || ids==(5u<<16))) {matches++;continue;}
++        if (ids==5 || ids==(5u<<16) || ((uint64_t)at+len>p.offset && at<p.offset+p.size)) return BOE_INVALID;
++    }
++    if (matches!=1 || p.offset>=toc || p.size>toc-p.offset) return BOE_INVALID;
++    *out=p;
++    return BOE_OK;
++}
++int boe_cdsp_inspect(const QcomSmem *m,BoeEdgeView *view) {
++    QcomSmemPartition p;
++    if (!view) return BOE_INVALID;
++    *view=(BoeEdgeView){0};
++    int part=boe_cdsp_partition(m,&p);
++    if (part) return part;
++    /* Only native uncached entries can back this transport. Reject duplicates
++     * and unaligned or incomplete records before constructing any FIFO. */
++    const uint16_t ids[ITEMS]={94,432,478,479,480};
++    Slice items[ITEMS]={0};
++    uint32_t used=qcom_smem_read32(m,p.offset+12);
++    if (used<32 || used>p.size || (used&7)) return BOE_INVALID;
++    for (uint32_t i=32;i<used;) {
++        if (used-i<16) return BOE_INVALID;
++        uint32_t entry=p.offset+i,w=qcom_smem_read32(m,entry),len=qcom_smem_read32(m,entry+4);
++        uint32_t pad=qcom_smem_read32(m,entry+8),top=pad>>16,bottom=pad&65535;
++        if ((w&65535)!=0xa5a5 || !len || bottom>=len || ((top|len)&7) ||
++            (uint64_t)i+16+top+len>used) return BOE_INVALID;
++        for (unsigned j=0;j<ITEMS;j++) if ((w>>16)==ids[j]) {
++            if (items[j].pos) return BOE_INVALID;
++            items[j]=(Slice){entry+16+top,len-bottom};
++        }
++        i+=16+top+len;
++    }
++    for (unsigned i=0;i<ITEMS;i++) if (!items[i].pos) return BOE_WAIT;
++    if (items[IN].len<QCOM_SMP2P_ITEM_BYTES || items[OUT].len<QCOM_SMP2P_ITEM_BYTES ||
++        items[DESC].len!=32 || items[TX].len!=0x4000 ||
++        items[RX].len<1024 || items[RX].len>65536 || (items[RX].len&7)) return BOE_INVALID;
++    BoeEdgeView v={(volatile uint32_t *)(m->base+items[IN].pos),
++                   (volatile uint32_t *)(m->base+items[OUT].pos),
++                   (volatile uint32_t *)(m->base+items[DESC].pos),
++                   m->base+items[TX].pos,m->base+items[RX].pos,items[TX].len,items[RX].len};
++    int rc=state(&v);
++    if (!rc) *view=v;
++    return rc;
++}
++int boe_cdsp_alive(const BoeEdge *e) {
++    return e && e->boot && e->boot->acquired && e->boot->ready && e->lease.valid &&
++        e->lease.valid(e->lease.context)==1 && !e->wire.retired && !e->glink.broken &&
++        e->wire.port.bus==&e->glink && state(&e->view)==BOE_OK;
++}
++static void kick(void *arg) {
++    BoeEdge *e=arg;
++    /* .184 remoteproc-cdsp/glink-edge mboxes = IPCC client 6, signal 0. */
++    if (boe_cdsp_alive(e)) e->lease.ring(e->lease.context,6,0);
++    else e->wire.retired=1;
++}
++int boe_cdsp_connect(BoeEdge *e,const QcomSmem *m,const BoeBoot *b,const BoeLease *lease,const BoePort *port) {
++    if (!e || e->boot || e->wire.channel || !b || !b->acquired || !b->ready || !lease ||
++        !lease->ring || !lease->valid || lease->valid(lease->context)!=1 || !port || port->bus ||
++        port->kind!=BOE_HVX || port->remotePid!=5 || !m || !m->base || !port->page) return BOE_INVALID;
++    uintptr_t page=(uintptr_t)port->page,base=(uintptr_t)m->base;
++    if (page<base?base-page<BOE_PAGE:page-base<m->size) return BOE_INVALID;
++    BoeEdgeView v;
++    int rc=boe_cdsp_inspect(m,&v);
++    if (rc) return rc;
++    volatile uint32_t *d=v.desc;
++    /* Our head and receive tail must be fresh. The remote may already
++     * have queued a version packet. Preserve its head and data. */
++    if (d[0] || d[1] || d[2]) return BOE_BUSY;
++    if (lease->valid(lease->context)!=1) return BOE_DOWN;
++    e->boot=b;e->lease=*lease;e->view=v;
++    QcomGlinkFifo tx={d+1,d,v.tx,v.txBytes},rx={d+3,d+2,v.rx,v.rxBytes};
++    qcom_glink_init(&e->glink,tx,rx,kick,e);
++    BoePort p=*port;p.bus=&e->glink;
++    rc=boe_rpc_init(&e->wire,&p);
++    if (rc) e->wire.retired=1;
++    return rc;
++}
++int boe_cdsp_pump(BoeEdge *e) {
++    if (!boe_cdsp_alive(e)) {if (e && e->boot) e->wire.retired=1;return BOE_DOWN;}
++    return boe_rpc_poll(&e->wire);
++}
+diff --git a/package/npu/CdspEdge.h b/package/npu/CdspEdge.h
+new file mode 100644
+index 0000000..9b15944
+--- /dev/null
++++ b/package/npu/CdspEdge.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU .184 qcom,smp2p-cdsp and remoteproc-cdsp GLINK edge.
++ * The platform owns mappings, the SMEM lock, exclusive generation, PD,
++ * page and domain lifetime. Call only from a serialized platform worker.
++ */
++#pragma once
++#include "CdspLink.h"
++#include "CdspFirmware.h"
++#include "QcomSmem.h"
++#include "QcomSmp2p.h"
++typedef struct {
++    volatile uint32_t *in,*out,*desc;
++    volatile uint8_t *tx,*rx;
++    uint32_t txBytes,rxBytes;
++} BoeEdgeView;
++typedef struct {
++    void *context;
++    /* The same freshly authenticated boot, translated page and user PD
++     * must still be exclusively owned. A valid lease returns 1. */
++    int (*valid)(void *);
++    void (*ring)(void *,unsigned client,unsigned signal);
++} BoeLease;
++typedef struct {
++    const BoeBoot *boot;
++    BoeLease lease;
++    BoeEdgeView view;
++    QcomGlink glink;
++    BoeRpc wire;
++} BoeEdge;
++/* Read-only. Caller holds the SMEM mutex while resolving the uncached items. */
++int boe_cdsp_partition(const QcomSmem *,QcomSmemPartition *);
++int boe_cdsp_open(BoeEdge *,void (*wait)(void *),void *);
++int boe_cdsp_inspect(const QcomSmem *,BoeEdgeView *);
++/* Preallocated, zeroed instance for a fresh domain. Never reattach to a running FIFO.
++ * port.bus must be null. The platform must supply a real, private mapped IOVA. */
++int boe_cdsp_connect(BoeEdge *,const QcomSmem *,const BoeBoot *,const BoeLease *,const BoePort *);
++int boe_cdsp_alive(const BoeEdge *);
++int boe_cdsp_pump(BoeEdge *);
++int boe_cdsp_challenge(BoeEdge *,void (*wait)(void *),void *);
+diff --git a/package/npu/CdspFirmware.c b/package/npu/CdspFirmware.c
+new file mode 100644
+index 0000000..b849c17
+--- /dev/null
++++ b/package/npu/CdspFirmware.c
+@@ -0,0 +1,85 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: .184 remoteproc-cdsp, memory-region plus QcomMdt. No guessed PAS IDs.
++ */
++#include "CdspFirmware.h"
++static int slice(void *ctx,uint64_t off,void *to,size_t n) {
++    BoeBlob *in=ctx;
++    if (!in || !in->bytes || off>in->length || n>in->length-off) return -1;
++    for (size_t i=0;i<n;i++) ((uint8_t *)to)[i]=in->bytes[off+i];
++    return 0;
++}
++static uint32_t u32(const uint8_t *p) {
++    return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
++}
++int boe_cdsp_plan(BoePlan *p,unsigned role,BoeBlob image) {
++    if (!p || role>=BOE_IMAGES || !image.bytes) return -1;
++    *p=(BoePlan){0};
++    /* .184 q6_cdsp_dtb_region and cdsp_region. These constants are bounds,
++       never virtual addresses and never the basis of an implicit mapping. */
++    uint64_t base=role==BOE_DTB?0x9de00000u:0x9ca00000u;
++    uint64_t cap=role==BOE_DTB?0x80000u:0x1400000u;
++    unsigned count=role==BOE_DTB?3:16;
++    if (image.length!=(role==BOE_DTB?36664u:5947816u)) return -2;
++    QcomMdtImage *m=&p->mdt;
++    if (qcom_mdt_parse(m,image.length,slice,&image) || m->elf64 || !m->relocatable ||
++        m->count!=count || m->hash!=(int)count-1 || m->min_address!=base ||
++        m->header_size!=52+32*count || u32(image.bytes+28)!=52 ||
++        u32(image.bytes+24)!=base || image.bytes[18]!=(role==BOE_DTB?1:164) || image.bytes[19] ||
++        m->segment[0].file_offset || m->segment[0].load || m->segment[0].memory_size ||
++        qcom_mdt_span(m)>cap || qcom_mdt_metadata_size(m)>8192) return -3;
++    uint64_t lastMem=0,lastFile=m->header_size;
++    for (unsigned i=1;i<count-1;i++) {
++        const QcomMdtSegment *s=&m->segment[i]; uint64_t at=0;
++        if (!s->load || !(s->flags&QCOM_MDT_RELOCATABLE) ||
++            qcom_mdt_place(m,i,base,cap,&at) || at<lastMem || s->file_offset<lastFile ||
++            s->file_offset>image.length || s->file_size>image.length-s->file_offset) return -4;
++        p->placed[i]=at;
++        lastMem=at+s->memory_size;
++        lastFile=s->file_offset+s->file_size;
++        p->loads++;
++    }
++    const QcomMdtSegment *hash=&m->segment[count-1];
++    if (hash->load || !hash->file_size || hash->file_offset<lastFile ||
++        hash->file_offset>image.length || hash->file_size!=image.length-hash->file_offset) return -5;
++    return 0;
++}
++int boe_cdsp_stop(BoeBoot *b) {
++    if (!b) return -1;
++    b->ready=0;
++    if (!b->acquired) return 0;
++    while (b->attempted) {
++        /* Never hand an active carveout back after a failed shutdown. */
++        if (b->owner.stop(b->owner.context,b->attempted-1)) return -8;
++        --b->attempted;
++    }
++    b->owner.release(b->owner.context);
++    b->acquired=0;
++    return 0;
++}
++int boe_cdsp_start(BoeBoot *b,const BoeBootOps *op,const BoeBlob images[BOE_IMAGES]) {
++    if (!b || b->acquired || !images || !op || !op->acquire || !op->authenticate ||
++        !op->place || !op->start || !op->waitReady || !op->stop || !op->release) return -1;
++    for (unsigned i=0;i<BOE_IMAGES;i++)
++        if (boe_cdsp_plan(&b->plan[i],i,images[i])) return -2;
++    b->owner=*op;
++    void *ctx=op->context;
++    if (op->acquire(ctx)) return -3;
++    b->acquired=1;
++    for (unsigned r=0;r<BOE_IMAGES;r++) {
++        BoeBlob blob=images[r]; BoePlan *p=&b->plan[r]; QcomMdtImage *m=&p->mdt;
++        if (qcom_mdt_metadata(m,slice,&blob,b->metadata,sizeof b->metadata)) goto fail;
++        b->attempted=r+1;
++        if (op->authenticate(ctx,r,b->metadata,qcom_mdt_metadata_size(m),qcom_mdt_span(m))) goto fail;
++        for (unsigned i=1;i<m->count-1;i++) {
++            const QcomMdtSegment *s=&m->segment[i];
++            if (op->place(ctx,r,p->placed[i],blob.bytes+s->file_offset,s->file_size,
++                          s->memory_size-s->file_size)) goto fail;
++        }
++        if (op->start(ctx,r)) goto fail;
++    }
++    if (op->waitReady(ctx,5000)) goto fail;
++    b->ready=1;
++    return 0;
++fail:
++    return boe_cdsp_stop(b)?-8:-4;
++}
+diff --git a/package/npu/CdspFirmware.h b/package/npu/CdspFirmware.h
+new file mode 100644
+index 0000000..26cd162
+--- /dev/null
++++ b/package/npu/CdspFirmware.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU .184 static DT, QcomMdt and Tb710fuAdsp's PAS sequencing.
++ * Only the platform owner can reserve regions and authenticate an image.
++ */
++#pragma once
++#include "QcomMdt.h"
++enum { BOE_DTB, BOE_CDSP, BOE_IMAGES };
++typedef struct {
++    const uint8_t *bytes;
++    size_t length;
++} BoeBlob;
++typedef struct {
++    QcomMdtImage mdt;
++    uint64_t placed[QCOM_MDT_MAX_SEGMENTS];
++    size_t loads;
++} BoePlan;
++typedef struct {
++    void *context;
++    /* Acquire both no-map regions and an independent power/clock lease atomically. */
++    int (*acquire)(void *);
++    int (*authenticate)(void *,unsigned image,const uint8_t *metadata,size_t length,uint64_t span);
++    /* Never hand the transport arbitrary physical addresses. Offset is inside image's own region.
++     * Platform must use aligned device writes for data and zero the final zeroFill bytes. */
++    int (*place)(void *,unsigned image,size_t offset,const uint8_t *,size_t length,size_t zeroFill);
++    int (*start)(void *,unsigned image);
++    int (*waitReady)(void *,unsigned timeoutMs);
++    /* Called for attempted images, including a rejected init. Must be idempotent. */
++    int (*stop)(void *,unsigned image);
++    void (*release)(void *);
++} BoeBootOps;
++typedef struct {
++    BoePlan plan[BOE_IMAGES];
++    uint8_t metadata[8192];
++    unsigned acquired,attempted,ready;
++    BoeBootOps owner;
++} BoeBoot;
++int boe_cdsp_plan(BoePlan *,unsigned,BoeBlob);
++int boe_cdsp_start(BoeBoot *,const BoeBootOps *,const BoeBlob images[BOE_IMAGES]);
++int boe_cdsp_stop(BoeBoot *);
+diff --git a/package/npu/CdspGate.h b/package/npu/CdspGate.h
+new file mode 100644
+index 0000000..fcc1a7b
+--- /dev/null
++++ b/package/npu/CdspGate.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: local TB321FU development control. Boot config stays unchanged.
++ * A fresh read-only inspection and a separate arm write are mandatory.
++ */
++#pragma once
++static inline int boe_cdsp_permitted(int stage,int command) {
++    switch (command) {
++        case 1: return stage==0 || stage==1 || stage==29;
++        case 29: return stage==1;
++        case 2: return stage==29;
++        case 4: return stage==7;
++        case 3: return 1;
++        default: return 0;
++    }
++}
+diff --git a/package/npu/CdspLink.c b/package/npu/CdspLink.c
+new file mode 100644
+index 0000000..5261eb5
+--- /dev/null
++++ b/package/npu/CdspLink.c
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU FastRPC invoke ABI. A single independent CDSP user-PD slot.
++ * Do not bind this channel to the audio bus, nor send unowned DMA addresses.
++ */
++#include "CdspLink.h"
++static void state(void *ctx,QcomGlinkChannel *c,int up) {
++    BoeRpc *r=ctx;
++    if (c!=r->channel) return;
++    r->up=!!up;
++    if (!up) r->retired=1;
++}
++static void rx(void *ctx,QcomGlinkChannel *c,const uint8_t *bytes,uint32_t len) {
++    BoeRpc *r=ctx;
++    if (c!=r->channel || r->retired || (len!=12 && len!=16)) {
++        r->stale++;return;
++    }
++    BoeResponse a={0};
++    __builtin_memcpy(&a,bytes,len);
++    if (r->received && r->received(r->peer,&a)) return;
++    if (!r->busy || r->done || a.context!=r->msg.context) {r->stale++;return;}
++    r->result=a.status?BOE_REMOTE:BOE_OK;
++    r->done=1;
++}
++int boe_rpc_init(BoeRpc *r,const BoePort *p) {
++    /* Use a fresh zeroed instance after remote teardown. Never recycle a timed-out page. */
++    if (!r || !p || r->channel || !p->bus || p->bus->broken || !p->page || !p->sync ||
++        ((uintptr_t)p->page & 4095) || p->remotePid!=5 || !p->client || p->client>INT32_MAX ||
++        p->handle==UINT32_MAX || (p->handle && p->handle<16) ||
++        (p->kind!=BOE_HVX && p->kind!=BOE_LOOPBACK)) return BOE_INVALID;
++    if (p->kind==BOE_HVX) {
++        if (!boe_cdsp_route(p->iova)) return BOE_INVALID;
++    } else if (!p->handle || p->iova<0x10000000ull || p->iova>0xfffff000ull || (p->iova&4095))
++        return BOE_INVALID;
++#ifdef KERNEL
++    if (p->kind!=BOE_HVX) return BOE_INVALID;
++#endif
++    r->port=*p;
++    const QcomGlinkClient client={state,rx};
++    r->channel=qcom_glink_channel(p->bus,BOE_RPC_CHANNEL,128,4,r->storage,&client,r,1);
++    return r->channel?BOE_OK:BOE_DOWN;
++}
++int boe_rpc_poll(BoeRpc *r) {
++    if (!r || !r->channel || r->retired) return BOE_DOWN;
++    if (qcom_glink_poll(r->port.bus)<0 || r->retired) {r->retired=1;return BOE_DOWN;}
++    if (r->up && r->next && r->next(r)<0) {r->retired=1;return BOE_DOWN;}
++    return r->up?BOE_OK:BOE_WAIT;
++}
++int boe_rpc_submit(BoeRpc *r,const BoeInput *in,uint64_t now,unsigned limit) {
++    if (!r || !boe_valid(in) || !limit || limit>5000 || now>UINT64_MAX-limit) return BOE_INVALID;
++    if (!r->channel || !r->up || r->retired || r->sequence==UINT32_MAX) return BOE_DOWN;
++    if (r->busy) return BOE_BUSY;
++    if (r->port.handle<16) return BOE_DOWN;
++    BoePort *p=&r->port;
++    BoeMeta m={0};
++    for (unsigned i=0;i<2;i++) {
++        /* Use a page-relative remote offset, never send a kernel virtual address. */
++        m.arg[i].pv=(uint32_t)p->iova+(i?BOE_OUTPUT:BOE_INPUT);
++        m.arg[i].len=i?sizeof(BoeOutput):sizeof(BoeInput);
++        m.map[i].num=1; m.map[i].index=i;
++        m.page[i].address=p->iova; m.page[i].bytes=BOE_PAGE;
++    }
++    __builtin_memset(p->page,0,BOE_PAGE);
++    __builtin_memcpy(p->page,&m,sizeof m);
++    __builtin_memcpy(p->page+BOE_INPUT,in,sizeof *in);
++    if (p->sync(p->ctx,1)) {r->retired=1;return BOE_IO;}
++    uint64_t token=((uint64_t)++r->sequence<<16)|0x101u; /* slot one, user PD */
++    r->msg=(BoeMessage){(int32_t)p->client,1,token,p->handle,BOE_SC,p->iova,BOE_PAGE};
++    r->deadline=now+limit;r->ticket=in->ticket;r->done=0;r->busy=1;
++    int rc=qcom_glink_send(p->bus,r->channel,&r->msg,sizeof r->msg);
++    if (rc) {
++        r->busy=0;
++        if (rc==QcomGlinkAgain) return BOE_WAIT;
++        r->retired=1;return BOE_DOWN;
++    }
++    return BOE_OK;
++}
++int boe_rpc_collect(BoeRpc *r,BoeOutput *out,uint64_t now) {
++    if (!r || !out || !r->busy || r->msg.sc!=BOE_SC) return BOE_INVALID;
++    *out=(BoeOutput){0};
++    if (r->retired || !r->up) return BOE_DOWN;
++    if (now>=r->deadline) {r->retired=1;return BOE_TIMEOUT;}
++    if (!r->done) return BOE_WAIT;
++    r->busy=r->done=0;
++    if (r->result) return r->result;
++    if (r->port.sync(r->port.ctx,0)) {r->retired=1;return BOE_IO;}
++    BoeOutput result;
++    __builtin_memcpy(&result,r->port.page+BOE_OUTPUT,sizeof result);
++    if (!boe_reply(&result,r->ticket,r->port.kind)) {r->retired=1;return BOE_WRONG;}
++    *out=result;
++    return BOE_OK;
++}
++
++/* remotectl1.open, method 2. Only the fixed private skeleton may be opened.
++ * An authenticated user PD with a resident module or an active loader must
++ * already exist. No path/handle is supplied by the inference client. */
++int boe_rpc_request_open(BoeRpc *r) {
++    if (!r || !r->channel || !r->up || r->retired || r->busy || r->port.handle ||
++        r->port.kind!=BOE_HVX || r->sequence==UINT32_MAX) return BOE_DOWN;
++    static const char name[]="boe_dense";
++    const unsigned off[4]={640,BOE_OPEN_NAME,BOE_OPEN_OUT,BOE_OPEN_ERROR};
++    const uint32_t sizes[4]={8,sizeof(name),8,128};
++    const uint32_t args[2]={sizeof(name),128};
++    BoePort *p=&r->port;
++    BoeOpenMeta m={0};
++    for (unsigned i=0;i<4;i++) {
++        m.arg[i].pv=(uint32_t)p->iova+off[i];m.arg[i].len=sizes[i];
++        m.map[i].num=1;m.map[i].index=i;
++        m.page[i].address=p->iova;m.page[i].bytes=BOE_PAGE;
++    }
++    __builtin_memset(p->page,0,BOE_PAGE);
++    __builtin_memcpy(p->page,&m,sizeof m);
++    __builtin_memcpy(p->page+off[0],args,sizeof args);
++    __builtin_memcpy(p->page+off[1],name,sizeof name);
++    __builtin_memset(p->page+off[2],255,8);
++    if (p->sync(p->ctx,1)) {r->retired=1;return BOE_IO;}
++    uint64_t id=((uint64_t)++r->sequence<<16)|0x101u;
++    r->msg=(BoeMessage){(int32_t)p->client,1,id,8,BOE_OPEN_SC,p->iova,BOE_PAGE};
++    r->done=0;r->busy=1;
++    int rc=qcom_glink_send(p->bus,r->channel,&r->msg,sizeof r->msg);
++    if (!rc) return BOE_OK;
++    r->busy=0;
++    if (rc==QcomGlinkAgain) return BOE_WAIT;
++    r->retired=1;return BOE_DOWN;
++}
++int boe_rpc_finish_open(BoeRpc *r) {
++    if (!r || !r->busy || r->msg.sc!=BOE_OPEN_SC || r->port.handle || !r->up || r->retired)
++        return BOE_DOWN;
++    if (!r->done) return BOE_WAIT;
++    r->busy=r->done=0;
++    uint32_t reply[2];
++    if (r->result) {r->retired=1;return BOE_REMOTE;}
++    if (r->port.sync(r->port.ctx,0)) {r->retired=1;return BOE_IO;}
++    __builtin_memcpy(reply,r->port.page+BOE_OPEN_OUT,sizeof reply);
++    if (reply[1] || reply[0]<16 || reply[0]==UINT32_MAX) {r->retired=1;return BOE_WRONG;}
++    r->port.handle=reply[0];
++    return BOE_OK;
++}
+diff --git a/package/npu/CdspLink.h b/package/npu/CdspLink.h
+new file mode 100644
+index 0000000..5d62908
+--- /dev/null
++++ b/package/npu/CdspLink.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: QcomGlink, Tb321fuFastRpc and TB321FU .184 glink-edge.
++ * One serialized owner, private CDSP FIFO and translated coherent page.
++ */
++#pragma once
++#include "BoeTensor.h"
++#include "QcomGlink.h"
++#define BOE_RPC_CHANNEL "fastrpcglink-apps-dsp"
++enum { BOE_PAGE=4096, BOE_INPUT=512, BOE_OUTPUT=1792, BOE_STEPS=512 };
++enum { BOE_OK=0, BOE_WAIT=1, BOE_INVALID=-1, BOE_DOWN=-2, BOE_BUSY=-3,
++       BOE_TIMEOUT=-4, BOE_REMOTE=-5, BOE_WRONG=-6, BOE_IO=-7 };
++typedef struct {
++    int32_t client,tid;
++    uint64_t context;
++    uint32_t handle,sc;
++    uint64_t dma,bytes;
++} BoeMessage;
++typedef struct {uint64_t context;int32_t status;uint32_t pad;} BoeResponse;
++typedef struct {
++    struct {uint64_t pv,len;} arg[2];
++    struct {uint32_t num,index;} map[2];
++    struct {uint64_t address,bytes;} page[2];
++    uint64_t fds[16];
++    uint32_t crc[64],poll;
++} BoeMeta;
++_Static_assert(sizeof(BoeMessage)==40 && sizeof(BoeResponse)==16,"FastRPC LP64");
++_Static_assert(offsetof(BoeMeta,poll)==464 && sizeof(BoeMeta)<=BOE_INPUT,"FastRPC layout");
++_Static_assert(BOE_INPUT+sizeof(BoeInput)<=BOE_OUTPUT && BOE_OUTPUT+sizeof(BoeOutput)<=BOE_PAGE,"slot");
++/* .184 compute CB2..CB8. The bank tag belongs in the DMA address,
++ * never in the virtual address passed to the remote skeleton. */
++static inline int boe_cdsp_route(uint64_t dma) {
++    unsigned cb=(uint32_t)(dma>>32);
++    return cb>=2 && cb<=8 && (uint32_t)dma>=0x10000000u && !(dma&4095u);
++}
++/* The middle .184 stream match masks bit 5. Match both values, once. */
++static inline int boe_cdsp_sids(unsigned cb,const uint16_t *sid,unsigned count) {
++    if (!sid || count!=4 || cb<2 || cb>8) return 0;
++    unsigned mask=0;
++    for (unsigned i=0;i<4;i++) {
++        const unsigned base=(unsigned)sid[i]-cb;
++        mask|=base==0x1960?1u:base==0xc00?2u:base==0xc20?4u:base==0x19c0?8u:0u;
++    }
++    return mask==15;
++}
++enum { BOE_OPEN_SC=0x02020200, BOE_OPEN_NAME=768, BOE_OPEN_OUT=896, BOE_OPEN_ERROR=1024 };
++typedef struct {
++    struct {uint64_t pv,len;} arg[4];
++    struct {uint32_t num,index;} map[4];
++    struct {uint64_t address,bytes;} page[4];
++    uint64_t fds[16];
++    uint32_t crc[64],poll;
++} BoeOpenMeta;
++_Static_assert(offsetof(BoeOpenMeta,poll)==544 && sizeof(BoeOpenMeta)<=640,"remotectl1 layout");
++typedef struct {
++    QcomGlink *bus;
++    uint32_t remotePid,handle,client,kind;
++    uint64_t iova;
++    uint8_t *page;
++    void *ctx;
++    int (*sync)(void *,int toDevice);
++} BoePort;
++typedef struct BoeRpcTag {
++    BoePort port;
++    QcomGlinkChannel *channel;
++    BoeMessage msg;
++    uint64_t deadline;
++    uint32_t sequence,ticket,up,busy,done,retired,stale;
++    int result;
++    void *peer;
++    int (*received)(void *,const BoeResponse *);
++    int (*next)(struct BoeRpcTag *);
++    uint8_t storage[4*128];
++} BoeRpc;
++int boe_rpc_init(BoeRpc *,const BoePort *);
++int boe_rpc_submit(BoeRpc *,const BoeInput *,uint64_t nowMs,unsigned timeoutMs);
++int boe_rpc_collect(BoeRpc *,BoeOutput *,uint64_t nowMs);
++int boe_rpc_poll(BoeRpc *);
++int boe_rpc_request_open(BoeRpc *);
++int boe_rpc_finish_open(BoeRpc *);
+diff --git a/package/npu/CdspPas.c b/package/npu/CdspPas.c
+new file mode 100644
+index 0000000..1e64c32
+--- /dev/null
++++ b/package/npu/CdspPas.c
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: Linux pineapple_cdsp_resource PAS IDs checked in tests/npu/board.py,
++ * BOE .184 reserved-memory and QcomScm. Firmware authentication is mandatory.
++ */
++#include "CdspPas.h"
++#include "QcomScm.h"
++static uint32_t pid(unsigned i) {return i==BOE_DTB?37u:18u;}
++uint64_t boe_pas_base(unsigned i) {return i==BOE_DTB?0x9de00000u:i==BOE_CDSP?0x9ca00000u:0;}
++size_t boe_pas_size(unsigned i) {return i==BOE_DTB?0x80000u:i==BOE_CDSP?0x1400000u:0;}
++int boe_pas_auth(BoePas *p,unsigned i,const uint8_t *meta,size_t n,uint64_t span) {
++    if (!p || !p->prepare || !p->command || !meta || !n || n>8192 || !span || i>=BOE_IMAGES ||
++        span>boe_pas_size(i) || (span&4095) || p->uncertain ||
++        p->initialized!=((1u<<i)-1) || p->started!=p->initialized) return -1;
++    uint64_t pa=0;
++    if (p->prepare(p->context,i,meta,n,&pa) || !pa || (pa&4095) || pa>UINT64_MAX-n) return -2;
++    if (pa<0x9de80000u && pa+n>0x9ca00000u) return -2;
++    int rc=p->command(p->context,QCOM_SCM_PAS_INIT_IMAGE,qcom_scm_args(2,QCOM_SCM_VAL,QCOM_SCM_RW,0),pid(i),pa,0);
++    /* A transport failure might have reached PAS. Keep all pages pinned.
++     * Never shut down an image whose ownership we could not establish. */
++    if (rc) {if (rc<0) p->uncertain=1;return -3;}
++    p->initialized|=1u<<i;
++    return p->command(p->context,QCOM_SCM_PAS_MEM_SETUP,qcom_scm_args(3,0,0,0),pid(i),boe_pas_base(i),span)?-4:0;
++}
++int boe_pas_start(BoePas *p,unsigned i) {
++    if (!p || !p->command || p->uncertain || i>=BOE_IMAGES ||
++        p->initialized!=((2u<<i)-1) || p->started!=((1u<<i)-1)) return -1;
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    if (p->command(p->context,QCOM_SCM_PAS_AUTH_AND_RESET,qcom_scm_args(1,0,0,0),pid(i),0,0)) return -2;
++    p->started|=1u<<i;
++    return 0;
++}
++int boe_pas_stop(BoePas *p,unsigned i) {
++    if (!p || !p->command || p->uncertain || i>=BOE_IMAGES || (p->initialized>>(i+1))) return -1;
++    if (!(p->initialized&(1u<<i))) return 0;
++    if (p->command(p->context,QCOM_SCM_PAS_SHUTDOWN,qcom_scm_args(1,0,0,0),pid(i),0,0)) return -2;
++    p->started&=~(1u<<i);p->initialized&=~(1u<<i);
++    return 0;
++}
++int boe_pas_copy(volatile uint8_t *base,unsigned i,size_t off,const uint8_t *src,size_t n,size_t z) {
++    size_t size=boe_pas_size(i);
++    if (!base || !size || (!src && n) || off>size || n>size-off || z>size-off-n) return -1;
++    /* Device mappings permit aligned single transactions only. Never let
++     * the compiler vectorize writes to the firmware windows. */
++    volatile uint8_t *dst=base+off;
++    while (n && ((uintptr_t)dst&7u)) { *dst++=*src++;--n; }
++    while (n>=8) {
++        uint64_t w;
++        __builtin_memcpy(&w,src,8);
++        *(volatile uint64_t *)dst=w;
++        n-=8;src+=8;dst+=8;
++    }
++    while (n) { *dst++=*src++;--n; }
++    while (z && ((uintptr_t)dst&7u)) { *dst++=0;--z; }
++    while (z>=8) {*(volatile uint64_t *)dst=0;dst+=8;z-=8;}
++    while (z) { *dst++=0;--z; }
++    return 0;
++}
+diff --git a/package/npu/CdspPas.h b/package/npu/CdspPas.h
+new file mode 100644
+index 0000000..a77943c
+--- /dev/null
++++ b/package/npu/CdspPas.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU .184 pineapple_cdsp_resource and QcomScm.h. */
++#pragma once
++#include "CdspFirmware.h"
++typedef struct {
++    void *context;
++    /* Only the platform can allocate/map the metadata. Retain until shutdown. */
++    int (*prepare)(void *,unsigned,const uint8_t *,size_t,uint64_t *);
++    int (*command)(void *,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
++    unsigned initialized,started,uncertain;
++} BoePas;
++int boe_pas_auth(BoePas *,unsigned,const uint8_t *,size_t,uint64_t);
++int boe_pas_start(BoePas *,unsigned);
++int boe_pas_stop(BoePas *,unsigned);
++int boe_pas_copy(volatile uint8_t *,unsigned,size_t,const uint8_t *,size_t,size_t);
++uint64_t boe_pas_base(unsigned);
++size_t boe_pas_size(unsigned);
+diff --git a/package/npu/CdspProcess.c b/package/npu/CdspProcess.c
+new file mode 100644
+index 0000000..eae17eb
+--- /dev/null
++++ b/package/npu/CdspProcess.c
+@@ -0,0 +1,208 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: .184 module fastrpc_init_create_dynamic_process (method 6),
++ * CDSP shell export table, Tb321fuFastRpc.cpp listener1 and apps_std.
++ * Only the original CDSP process image and one fixed read-only file.
++ * No caller paths, physical addresses or external commands.
++ */
++#include "CdspProcess.h"
++enum { ARGS=640, DATA=768, REPLY=DATA+BOE_NEXT_BYTES, REQUEST=REPLY+128 };
++_Static_assert(REQUEST+BOE_NEXT_BYTES<=BOE_MAIL_BYTES,"listener layout");
++typedef struct {uint8_t *ptr;unsigned n;} Field;
++static unsigned get(const uint8_t *p) {unsigned x;__builtin_memcpy(&x,p,4);return x;}
++static void put(uint8_t *p,unsigned x) {__builtin_memcpy(p,&x,4);}
++static int equal(Field f,const char *s) {
++    size_t n=__builtin_strlen(s)+1;
++    return f.n==n && !__builtin_memcmp(f.ptr,s,n);
++}
++static int file(BoeProcess *p,Field *a,unsigned method,unsigned ni,unsigned no) {
++    if (!ni || a[0].n<4) return 2;
++    unsigned fd=get(a[0].ptr);
++    if (method==31) method=fd;
++    if (method==0 || method==19) {
++        if (ni!=(method==0?3u:5u) || no!=1 || a[ni].n<4) return 2;
++        if (p->opened || (!equal(a[ni-1],"rb") && !equal(a[ni-1],"r")) ||
++            !equal(a[ni-2],"libboe_dense_skel.so")) return 39;
++        put(a[ni].ptr,1);p->opened=1;p->position=0;p->eof=0;return 0;
++    }
++    if (ni!=1 || fd!=1 || !p->opened || p->position>BOE_SKEL_BYTES) return 9;
++    if (method==3 && !no) {p->opened=0;return 0;}
++    if (method==4 && no==2 && a[0].n>=8 && a[1].n>=8) {
++        unsigned n=get(a[0].ptr+4);
++        if (n>a[2].n) return 6;
++        unsigned left=BOE_SKEL_BYTES-p->position;
++        p->eof=n>left;
++        if (n>left) n=left;
++        if (n) {__builtin_memcpy(a[2].ptr,p->files.skel+p->position,n);p->reads++;}
++        p->position+=n;put(a[1].ptr,n);put(a[1].ptr+4,p->eof);return 0;
++    }
++    if (method==9 && !no && a[0].n>=12) {
++        unsigned mode=get(a[0].ptr+8);
++        int64_t np=(int32_t)get(a[0].ptr+4);
++        if (mode>2) return 2;
++        np+=mode==0?0:mode==1?p->position:BOE_SKEL_BYTES;
++        if (np<0 || np>BOE_SKEL_BYTES) return 2;
++        p->position=(unsigned)np;p->eof=0;return 0;
++    }
++    if (!no && (method==11 || method==14)) {
++        if (method==11) p->position=0;
++        p->eof=0;return 0;
++    }
++    if (no==1 && a[1].n>=4 && (method==8 || method==12 || method==13)) {
++        put(a[1].ptr,method==8?p->position:method==12?p->eof:0);return 0;
++    }
++    if (method==10 && no==1 && a[1].n>=8) {
++        put(a[1].ptr,BOE_SKEL_BYTES);put(a[1].ptr+4,0);return 0;
++    }
++    return 5;
++}
++int boe_cdsp_dispatch(BoeProcess *p,unsigned handle,unsigned sc,unsigned n,uint8_t *out,unsigned *written) {
++    if (!written) return 2;
++    *written=0;
++    const unsigned ni=(sc>>16)&255,no=(sc>>8)&255,method=(sc>>24)&31;
++    if (!p || !out || !p->files.skel || n>BOE_NEXT_BYTES || ni+no>8 || (sc&255)) return 2;
++    Field a[8]={0};
++    unsigned at=0,size=0;
++    for (unsigned i=0;i<ni+no;i++) {
++        if (at>n || n-at<4) return 2;
++        unsigned len=get(p->packet+at);at+=4;
++        if (len>BOE_NEXT_BYTES) return 6;
++        a[i].n=len;
++        if (i<ni) {
++            if (!len) continue;
++            at=(at+7)&~7u;
++            if (at>n || n-at<len) return 2;
++            a[i].ptr=p->packet+at;at+=len;
++        } else {
++            if (size>BOE_NEXT_BYTES-4) return 6;
++            put(out+size,len);size+=4;
++            if (!len) continue;
++            size=(size+7)&~7u;
++            if (size>BOE_NEXT_BYTES || BOE_NEXT_BYTES-size<len) return 6;
++            a[i].ptr=out+size;size+=len;
++            __builtin_memset(a[i].ptr,0,len);
++        }
++    }
++    int status=5;
++    if (!handle && !method && ni==2 && no==2 && a[2].n>=8) {
++        if (!equal(a[1],"apps_std")) return 39;
++        put(a[2].ptr,1);status=0;
++    } else if (!handle && method==1 && ni==1 && no==1 && a[1].n>=4) status=0;
++    else if (handle==1) status=file(p,a,method,ni,no);
++    if (!status) *written=size;
++    return status;
++}
++static void describe(BoeOpenMeta *m,unsigned i,uint64_t base,unsigned at,unsigned bytes) {
++    if (!bytes) return;
++    m->arg[i].pv=(uint32_t)base+at;
++    m->arg[i].len=bytes;
++    m->map[i].num=1;m->map[i].index=i;
++    m->page[i].address=base+(at&~4095u);
++    m->page[i].bytes=((at&4095)+bytes+4095)&~4095u;
++}
++/* Invoke the original shell with zero process attributes. The firmware
++ * retains its normal admission policy. METHOD 7 and alternate shells are
++ * intentionally unavailable. Root handles are not inference handles. */
++static int start(BoeRpc *r,const BoeFiles *f,unsigned sc) {
++    BoePort *p=&r->port;
++    if (r->busy || r->retired || r->sequence==UINT32_MAX) return BOE_DOWN;
++    __builtin_memset(p->page,0,BOE_PAGE);
++    if (sc==BOE_CREATE) {
++        const char name[]="boe_dense29";
++        uint32_t init[6]={p->client,sizeof name,BOE_SHELL_BYTES,1,0,0};
++        uint64_t range[2]={f->heap,BOE_HEAP_BYTES};
++        BoeOpenMeta m={0};
++        describe(&m,0,p->iova,ARGS,sizeof init);
++        describe(&m,1,p->iova,DATA,sizeof name);
++        describe(&m,2,f->shell,0,BOE_SHELL_BYTES);
++        describe(&m,3,p->iova,DATA+128,sizeof range);
++        __builtin_memcpy(p->page,&m,sizeof m);
++        __builtin_memcpy(p->page+ARGS,init,sizeof init);
++        __builtin_memcpy(p->page+DATA,name,sizeof name);
++        __builtin_memcpy(p->page+DATA+128,range,sizeof range);
++    }
++    if (p->sync(p->ctx,1)) return BOE_IO;
++    uint64_t id=((uint64_t)++r->sequence<<16)|0x101u;
++    r->msg=(BoeMessage){sc==BOE_CREATE?0:(int32_t)p->client,1,id,sc==BOE_CREATE?1u:7u,sc,p->iova,BOE_PAGE};
++    r->done=0;r->busy=1;
++    int rc=qcom_glink_send(p->bus,r->channel,&r->msg,sizeof r->msg);
++    if (!rc) return BOE_OK;
++    r->busy=0;return rc==QcomGlinkAgain?BOE_WAIT:BOE_DOWN;
++}
++static int accept(void *ptr,const BoeResponse *a) {
++    BoeProcess *p=ptr;
++    if (!p->waiting || p->done || a->context!=p->pending.context) return 0;
++    p->status=a->status;p->done=1;return 1;
++}
++/* The listener can be blocked in next2 while the foreground slot waits
++ * for remotectl1.open. Both are polled on the same serialized work loop. */
++static int listen(BoeRpc *r) {
++    BoeProcess *p=r->peer;
++    if (!p || !p->live || r->retired) return BOE_DOWN;
++    BoeFiles *f=&p->files;
++    if (p->waiting) {
++        if (!p->done) return BOE_OK;
++        if (p->status || f->sync(f->ctx,0)) return BOE_REMOTE;
++        p->done=p->waiting=0;
++        if (++p->turns>512) return BOE_DOWN;
++        uint32_t info[4];
++        __builtin_memcpy(info,f->mail+REPLY,sizeof info);
++        if (info[3]>BOE_NEXT_BYTES) return BOE_WRONG;
++        __builtin_memcpy(p->packet,f->mail+REQUEST,info[3]);
++        __builtin_memset(f->mail,0,BOE_MAIL_BYTES);
++        p->prev[0]=info[0];
++        p->prev[1]=boe_cdsp_dispatch(p,info[1],info[2],info[3],f->mail+DATA,&p->prev[2]);
++    }
++    BoeOpenMeta m={0};
++    describe(&m,0,f->dma,ARGS,16);
++    describe(&m,1,f->dma,DATA,p->prev[2]);
++    describe(&m,2,f->dma,REPLY,16);
++    describe(&m,3,f->dma,REQUEST,BOE_NEXT_BYTES);
++    __builtin_memcpy(f->mail,&m,sizeof m);
++    __builtin_memcpy(f->mail+ARGS,p->prev,16);
++    if (r->sequence==UINT32_MAX || f->sync(f->ctx,1)) return BOE_IO;
++    uint64_t id=((uint64_t)++r->sequence<<16)|0x201u;
++    p->pending=(BoeMessage){(int32_t)r->port.client,2,id,7,BOE_NEXT,f->dma,BOE_MAIL_BYTES};
++    p->waiting=1;
++    int rc=qcom_glink_send(r->port.bus,r->channel,&p->pending,sizeof p->pending);
++    if (!rc) return BOE_OK;
++    p->waiting=0;return rc==QcomGlinkAgain?BOE_WAIT:BOE_DOWN;
++}
++int boe_cdsp_create(BoeEdge *e,BoeProcess *p,const BoeFiles *f,void (*wait)(void *),void *ctx) {
++    if (!e || !p || !f || !f->mail || !f->skel || !f->sync || !wait ||
++        ((uintptr_t)f->mail&4095) || p->live || !boe_cdsp_alive(e)) return BOE_INVALID;
++    BoeRpc *r=&e->wire;
++    if (r->busy || r->peer || r->port.handle || r->port.kind!=BOE_HVX || !r->up) return BOE_DOWN;
++    uint64_t dma[4]={r->port.iova,f->dma,f->shell,f->heap};
++    const unsigned bytes[4]={BOE_PAGE,BOE_MAIL_BYTES,BOE_SHELL_MAP,BOE_HEAP_BYTES};
++    for (unsigned i=0;i<4;i++) {
++        if (!boe_cdsp_route(dma[i]) || (dma[i]>>32)!=(dma[0]>>32) ||
++            (uint32_t)dma[i]>0x100000000ull-bytes[i]) return BOE_INVALID;
++        for (unsigned j=0;j<i;j++)
++            if (dma[i]<dma[j]+bytes[j] && dma[j]<dma[i]+bytes[i]) return BOE_INVALID;
++    }
++    p->files=*f;
++    for (unsigned step=0;step<2;step++) {
++        int ok=0;
++        for (unsigned i=0;i<1000;i++) {
++            if (boe_cdsp_pump(e)<0) break;
++            if (!r->busy) {
++                if (start(r,f,step?BOE_LISTEN:BOE_CREATE)<0) break;
++            } else if (r->done) {
++                r->busy=r->done=0;
++                ok=!r->result && !r->port.sync(r->port.ctx,0);
++                break;
++            }
++            wait(ctx);
++        }
++        if (!ok) {r->retired=1;return BOE_REMOTE;}
++    }
++    __builtin_memset(f->mail,0,BOE_MAIL_BYTES);
++    p->prev[3]=BOE_NEXT_BYTES;p->live=1;
++    r->peer=p;r->received=accept;r->next=listen;
++    for (unsigned i=0;i<300;i++) {
++        if (boe_cdsp_pump(e)<0) break;
++        if (p->waiting) return BOE_OK;
++        wait(ctx);
++    }
++    r->retired=1;return BOE_TIMEOUT;
++}
+diff --git a/package/npu/CdspProcess.h b/package/npu/CdspProcess.h
+new file mode 100644
+index 0000000..19e7416
+--- /dev/null
++++ b/package/npu/CdspProcess.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU .184 CDSP fastrpc_shell_3 and frpc-adsprpc.ko,
++ * package/audio/Tb321fuFastRpc.cpp and local Dense29.
++ * Session belongs to exactly one serialized edge. No shared ADSP objects.
++ */
++#pragma once
++#include "CdspEdge.h"
++enum {
++    BOE_SHELL_BYTES=1307608, BOE_SKEL_BYTES=5228, BOE_HEAP_BYTES=5*1024*1024,
++    BOE_SHELL_MAP=(BOE_SHELL_BYTES+4095)&~4095,
++    BOE_NEXT_BYTES=32768, BOE_MAIL_BYTES=17*4096,
++    BOE_CREATE=0x06040000, BOE_LISTEN=0x05000000, BOE_NEXT=0x06020200
++};
++typedef struct {
++    uint64_t dma,shell,heap;
++    uint8_t *mail;
++    const uint8_t *skel;
++    void *ctx;
++    int (*sync)(void *,int);
++} BoeFiles;
++typedef struct {
++    BoeFiles files;
++    BoeMessage pending;
++    unsigned waiting,done,live,position,opened,eof,reads,turns;
++    int status;
++    uint32_t prev[4];
++    /* Copy remote strings and length fields off the shared mapping before parsing. */
++    uint8_t packet[BOE_NEXT_BYTES];
++} BoeProcess;
++int boe_cdsp_create(BoeEdge *,BoeProcess *,const BoeFiles *,void (*wait)(void *),void *);
++int boe_cdsp_dispatch(BoeProcess *,unsigned handle,unsigned sc,unsigned n,uint8_t *output,unsigned *outBytes);
+diff --git a/package/npu/CdspProof.c b/package/npu/CdspProof.c
+new file mode 100644
+index 0000000..03e8fc3
+--- /dev/null
++++ b/package/npu/CdspProof.c
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: Dense29 ABI. Independent known answers, no local inference path.
++ * Challenge is sent through the live edge before publishing the service.
++ */
++#include "CdspEdge.h"
++int boe_cdsp_challenge(BoeEdge *e,void (*wait)(void *),void *ctx) {
++    if (!e || !wait || !boe_cdsp_alive(e) || e->wire.port.kind!=BOE_HVX ||
++        e->wire.busy || !e->wire.up) return BOE_DOWN;
++    BoeInput in={.abi=BOE_ABI,.ticket=0x29300001u};
++    BoeOutput out;
++    in.x[0]=-3;in.w[0][9]=-17;in.b[9]=-7;
++    in.x[31]=127;in.w[31][31]=127;in.b[31]=1;
++    in.b[2]=-5;
++    for (unsigned turn=0;turn<2;turn++) {
++        if (turn) {in.ticket++;in.x[0]=1;in.x[31]=-128;in.b[23]=77;}
++        unsigned sent=0,ok=0;
++        for (unsigned i=0;i<300;i++) {
++            if (boe_cdsp_pump(e)<0) break;
++            int rc=sent?boe_rpc_collect(&e->wire,&out,i):boe_rpc_submit(&e->wire,&in,i,300-i);
++            if (rc<0) break;
++            if (rc==BOE_OK && sent) {
++                ok=1;
++                for (unsigned j=0;j<32;j++) {
++                    int expected=turn?(j==23?77:0):(j==9?44:j==31?16130:0);
++                    if (out.y[j]!=expected) ok=0;
++                }
++                break;
++            }
++            if (rc==BOE_OK) sent=1;
++            wait(ctx);
++        }
++        if (!ok) {e->wire.retired=1;return BOE_WRONG;}
++    }
++    return BOE_OK;
++}
++int boe_cdsp_open(BoeEdge *e,void (*wait)(void *),void *ctx) {
++    if (!e || !wait || !boe_cdsp_alive(e) || e->wire.port.handle || e->wire.busy) return BOE_DOWN;
++    unsigned sent=0;
++    for (unsigned i=0;i<1000;i++) {
++        int rc=boe_cdsp_pump(e);
++        if (rc==BOE_OK) {
++            rc=sent?boe_rpc_finish_open(&e->wire):boe_rpc_request_open(&e->wire);
++            if (rc==BOE_OK && sent) return BOE_OK;
++            if (rc==BOE_OK) sent=1;
++        }
++        if (rc<0) {e->wire.retired=1;return rc;}
++        wait(ctx);
++    }
++    e->wire.retired=1;
++    return BOE_TIMEOUT;
++}
+diff --git a/package/npu/CdspService.cpp b/package/npu/CdspService.cpp
+new file mode 100644
+index 0000000..fdce8ad
+--- /dev/null
++++ b/package/npu/CdspService.cpp
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: IOService and IOUserClient conventions in Tb710fuAudioService.
++// Attach only to a private verified CDSP port. No user-supplied address,
++// service handle, firmware or PAS command. No activation at static init.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/libkern.h>
++#include <kern/task.h>
++#include <kern/clock.h>
++#include "CdspBoard.h"
++class Tb321fuCdsp final : public IOService {
++    OSDeclareDefaultStructors(Tb321fuCdsp)
++    IOLock *lock=nullptr;
++    BoeEdge *edge=nullptr;
++public:
++    bool start(IOService *provider) override {
++        if (!IOService::start(provider)) return false;
++        lock=IOLockAlloc();
++        if (!lock) {IOService::stop(provider);return false;}
++        return true;
++    }
++    void free() override {
++        if (lock) IOLockFree(lock);
++        IOService::free();
++    }
++    void unbind() {
++        IOLockLock(lock);
++        if (edge) edge->wire.retired=1;
++        edge=nullptr;
++        IOLockUnlock(lock);
++    }
++    void stop(IOService *provider) override {
++        unbind();
++        IOService::stop(provider);
++    }
++    bool bind(BoeEdge *candidate) {
++        if (!boe_cdsp_alive(candidate)) return false;
++        BoeRpc *rpc=&candidate->wire;
++        if (!rpc->channel ||
++            rpc->port.kind!=BOE_HVX || rpc->port.remotePid!=5 || !rpc->up ||
++            rpc->port.handle<16 || rpc->port.handle==UINT32_MAX || !boe_cdsp_route(rpc->port.iova) ||
++            rpc->retired || rpc->busy) return false;
++        IOLockLock(lock);
++        const bool usable=!isInactive() && !edge;
++        if (usable) edge=candidate;
++        IOLockUnlock(lock);
++        if (usable) registerService();
++        return usable;
++    }
++    IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) override;
++    IOReturn run(const BoeInput *input,BoeOutput *output);
++};
++class Tb321fuCdspUserClient final : public IOUserClient {
++    OSDeclareDefaultStructors(Tb321fuCdspUserClient)
++    task_t owner=nullptr;
++public:
++    bool initWithTask(task_t t,void *s,UInt32 k,OSDictionary *p) override {
++        if (!t || !IOUserClient::initWithTask(t,s,k,p)) return false;
++        owner=t;
++        return true;
++    }
++    bool start(IOService *p) override {
++        if (!OSDynamicCast(Tb321fuCdsp,p) || !IOUserClient::start(p)) return false;
++        setProperty("IOUserClientDefaultLocking",kOSBooleanTrue);
++        return true;
++    }
++    IOReturn clientClose() override {terminate();return kIOReturnSuccess;}
++    IOReturn clientDied() override {return clientClose();}
++    IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *args,
++        IOExternalMethodDispatch *,OSObject *,void *) override {
++        if (owner!=current_task() || isInactive()) return kIOReturnNotPermitted;
++        if (selector!=0 || !args || args->asyncWakePort || args->structureInputDescriptor ||
++            args->structureOutputDescriptor || args->scalarInputCount || args->scalarOutputCount ||
++            !args->structureInput || args->structureInputSize!=sizeof(BoeInput) ||
++            !args->structureOutput || args->structureOutputSize!=sizeof(BoeOutput)) return kIOReturnBadArgument;
++        auto *service=OSDynamicCast(Tb321fuCdsp,getProvider());
++        if (!service || service->isInactive()) return kIOReturnOffline;
++        auto *out=static_cast<BoeOutput *>(args->structureOutput);
++        *out={};
++        return service->run(static_cast<const BoeInput *>(args->structureInput),out);
++    }
++};
++OSDefineMetaClassAndStructors(Tb321fuCdsp, IOService)
++OSDefineMetaClassAndStructors(Tb321fuCdspUserClient, IOUserClient)
++IOReturn Tb321fuCdsp::newUserClient(task_t t,void *security,UInt32 type,OSDictionary *props,IOUserClient **out) {
++    if (!out || type!=0 || isInactive()) return kIOReturnUnsupported;
++    auto *c=new Tb321fuCdspUserClient;
++    if (!c) return kIOReturnNoMemory;
++    if (!c->initWithTask(t,security,type,props) || !c->attach(this)) {
++        c->release();return kIOReturnNoResources;
++    }
++    if (!c->start(this)) { c->detach(this); c->release();return kIOReturnNotReady; }
++    *out=c;
++    return kIOReturnSuccess;
++}
++static uint64_t nowMs() {
++    uint64_t n=0;
++    absolutetime_to_nanoseconds(mach_absolute_time(),&n);
++    return n/1000000;
++}
++IOReturn Tb321fuCdsp::run(const BoeInput *input,BoeOutput *output) {
++    if (!boe_valid(input)) return kIOReturnBadArgument;
++    if (!IOLockTryLock(lock)) return kIOReturnBusy;
++    IOReturn result=kIOReturnOffline;
++    BoeRpc *link=edge?&edge->wire:nullptr;
++    if (link && !link->retired && link->up) {
++        const uint64_t start=nowMs();
++        bool sent=false;
++        result=kIOReturnTimeout;
++        for (unsigned i=0;i<BOE_STEPS;i++) {
++            if (boe_cdsp_pump(edge)<0) { result=kIOReturnOffline;break; }
++            const uint64_t time=nowMs();
++            if (time-start>=300) break;
++            int rc=sent?boe_rpc_collect(link,output,time):
++                boe_rpc_submit(link,input,time,static_cast<unsigned>(300-(time-start)));
++            if (rc<0) { result=kIOReturnIOError;break; }
++            if (rc==BOE_OK) {
++                if (sent) {boe_cdsp_count_reply();result=kIOReturnSuccess;break;}
++                sent=true;
++            }
++            IOSleep(1);
++        }
++        if (sent && result!=kIOReturnSuccess) link->retired=1;
++    }
++    IOLockUnlock(lock);
++    return result;
++}
++// The platform must stop polling this dedicated link before binding, and
++// unbind before freeing it, resetting the CDSP or returning its page.
++extern "C" IOService *boe_cdsp_publish(IOService *parent,BoeEdge *candidate) {
++    if (!parent || !boe_cdsp_alive(candidate)) return nullptr;
++    auto *s=new Tb321fuCdsp;
++    if (!s) return nullptr;
++    if (!s->init() || !s->attach(parent)) { s->release();return nullptr; }
++    if (!s->start(parent)) { s->detach(parent);s->release();return nullptr; }
++    if (!s->bind(candidate)) { s->stop(parent);s->detach(parent);s->release();return nullptr; }
++    return s;
++}
++extern "C" void boe_cdsp_withdraw(IOService *service) {
++    auto *s=OSDynamicCast(Tb321fuCdsp,service);
++    if (s) { s->unbind();s->terminate();s->release(); }
++}
+diff --git a/package/npu/CdspService.h b/package/npu/CdspService.h
+new file mode 100644
+index 0000000..7187b1d
+--- /dev/null
++++ b/package/npu/CdspService.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: TB321FU BOE 0029 driver lifecycle. XNU platform owner only.
++ * Hold the boot and edge leases until withdraw returns. Pump the edge
++ * to a live channel before publication, then hand polling to the service.
++ */
++#pragma once
++class IOService;
++extern "C" {
++#include "CdspEdge.h"
++IOService *boe_cdsp_publish(IOService *,BoeEdge *);
++void boe_cdsp_withdraw(IOService *);
++}
+diff --git a/package/npu/Hexagon.c b/package/npu/Hexagon.c
+new file mode 100644
+index 0000000..6b51564
+--- /dev/null
++++ b/package/npu/Hexagon.c
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: local 0029 int8 dense operator, clang Hexagon v75 128-byte HVX vector ABI.
++ * External buffers need only 4-byte alignment. Use the .184 QuRT 128-byte HVX context on the calling thread.
++ */
++#include "BoeTensor.h"
++#if defined(__hexagon__)
++#if __HEXAGON_ARCH__ != 75 || __HVX_ARCH__ != 75 || __HVX_LENGTH__ != 128
++#error Wrong DSP vector target
++#endif
++#define BOE_EXECUTOR BOE_HVX
++#else
++#define BOE_EXECUTOR BOE_LOOPBACK
++#endif
++typedef int32_t Words __attribute__((vector_size(128)));
++typedef int8_t Bytes __attribute__((vector_size(32)));
++__attribute__((noinline)) int boe_vectors(const BoeInput *in,BoeOutput *out) {
++    if (!out || !boe_valid(in)) return -1;
++    Words acc;
++    __builtin_memcpy(&acc,in->b,sizeof acc);
++    for (unsigned i=0;i<BOE_N;i++) {
++        Bytes row;
++        __builtin_memcpy(&row,in->w[i],sizeof row);
++        acc+=__builtin_convertvector(row,Words)*(int32_t)in->x[i];
++    }
++    acc=acc & (acc>0);
++    __builtin_memcpy(out->y,&acc,sizeof acc);
++    out->backend=BOE_EXECUTOR;out->ticket=in->ticket;out->abi=BOE_ABI;
++    return 0;
++}
++#if defined(__hexagon__)
++/* Exports of the original .184 CDSP fastrpc_shell_3. Fail rather than
++ * executing an HVX instruction without ownership of the vector unit. */
++extern __attribute__((visibility("default"))) int qurt_hvx_try_lock(int mode);
++extern __attribute__((visibility("default"))) int qurt_hvx_unlock(void);
++/* FastRPC static skeleton, method 0, one argument each way. */
++typedef union { struct {void *pv; int len;} buf; uint32_t handle; } RemoteArg;
++__attribute__((visibility("default"))) int boe_dense_skel_invoke(uint32_t sc,RemoteArg *args) {
++    if (sc!=BOE_SC || !args || !args[0].buf.pv || !args[1].buf.pv ||
++        args[0].buf.len!=(int)sizeof(BoeInput) || args[1].buf.len!=(int)sizeof(BoeOutput)) return 2;
++    uintptr_t a=(uintptr_t)args[0].buf.pv,b=(uintptr_t)args[1].buf.pv;
++    if ((a|b)&3u || (a<=b?b-a<sizeof(BoeInput):a-b<sizeof(BoeOutput))) return 2;
++    if (qurt_hvx_try_lock(1)) return 5;
++    int rc=boe_vectors(args[0].buf.pv,args[1].buf.pv);
++    if (qurt_hvx_unlock()) return 5;
++    return rc?2:0;
++}
++#endif
+diff --git a/package/npu/Reference.c b/package/npu/Reference.c
+new file mode 100644
+index 0000000..0ba0813
+--- /dev/null
++++ b/package/npu/Reference.c
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: scalar oracle for the local 0029 model. Deliberately separate from the DSP path.
++ */
++#include "BoeTensor.h"
++int boe_reference(const BoeInput *in,BoeOutput *out) {
++    if (!out || !boe_valid(in)) return -1;
++    for (unsigned j=0;j<BOE_N;j++) {
++        int64_t a=in->b[j];
++        for (unsigned i=0;i<BOE_N;i++) a+=(int64_t)in->x[i]*in->w[i][j];
++        out->y[j]=a<0?0:(int32_t)a;
++    }
++    out->backend=BOE_REFERENCE; out->ticket=in->ticket; out->abi=BOE_ABI;
++    return 0;
++}
+diff --git a/scripts/build-tb321fu-npu-client.py b/scripts/build-tb321fu-npu-client.py
+new file mode 100755
+index 0000000..fd03d5f
+--- /dev/null
++++ b/scripts/build-tb321fu-npu-client.py
+@@ -0,0 +1,35 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: Dense29.h and SDK CoreML headers. Only the live IOConnect client is included.
++from pathlib import Path
++import argparse,hashlib,runpy,subprocess as sp,tempfile
++def main():
++    p=argparse.ArgumentParser()
++    p.add_argument('--sdk',type=Path,required=True)
++    p.add_argument('--out',type=Path,required=True)
++    args=p.parse_args()
++    d=Path(__file__).resolve().parents[1]
++    a=d/'apps/boe-npu'
++    out=args.out.resolve()
++    assert __debug__ and d!=out and d not in out.parents
++    out.mkdir(parents=True,exist_ok=True)
++    def call(*args):
++        return sp.check_output([str(arg) for arg in args],timeout=90)
++    with tempfile.TemporaryDirectory() as t:
++        f=Path(t)/'Dense29.o'
++        call('clang','-target','arm64e-apple-macos27.0','-isysroot',args.sdk.resolve(strict=True),'-std=gnu17',
++             '-fobjc-arc','-fblocks','-fno-objc-exceptions','-O2','-march=armv8.3-a+nosve+nosve2',
++             '-Wall','-Wextra','-Werror','-Wno-deprecated-declarations','-I',d/'package/npu',
++             '-c',a/'Dense29.m','-o',f)
++        symbols=call('llvm-nm',f)
++        for key in [b'_OBJC_CLASS_$_TB321FUDense29',b'_IOConnectCallStructMethod',b'_IOServiceOpen',
++                    b'_OBJC_CLASS_$_MLMultiArray',b'_OBJC_CLASS_$_MLDictionaryFeatureProvider']:
++            assert key in symbols,key
++        for key in [b'boe_loop',b'boe_reference',b'boe_vectors',b'boeChooseTestBackend',b'boeLastBackend']:
++            assert key not in symbols and key not in f.read_bytes(),key
++        lib=Path(t)/'libBoeCoreML.a'
++        call('llvm-ar','rcsD',lib,f)
++        (out/lib.name).write_bytes(lib.read_bytes())
++        print('PASS ARM64e IOKit-only MLCustomModel archive, no loopback, CPU or diagnostics',hashlib.sha256(lib.read_bytes()).hexdigest())
++        (out/'Dense29.mlmodel').write_bytes(runpy.run_path(str(a/'make-model.py'))['model']())
++if __name__=='__main__':main()
+diff --git a/scripts/build-tb321fu-npu.py b/scripts/build-tb321fu-npu.py
+new file mode 100755
+index 0000000..0b45066
+--- /dev/null
++++ b/scripts/build-tb321fu-npu.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: scripts/build-tb321fu-audio.py, UniXNU kernel_target and XNU build records.
++"""Build a separate ARM64e development archive. Never modify the active kernel link."""
++import argparse, os, json, subprocess, runpy, hashlib
++from pathlib import Path
++ROOT=Path(__file__).resolve().parents[1]
++def main():
++    parser=argparse.ArgumentParser()
++    parser.add_argument('--tree',type=Path,required=True)
++    parser.add_argument('--out',type=Path,required=True)
++    args=parser.parse_args()
++    tree=args.tree.resolve(strict=True)
++    output=args.out.resolve()
++    if not __debug__ or tree in output.parents or output==tree or ROOT in output.parents:
++        raise SystemExit('Use a private build output outside the source and kernel trees')
++    output.mkdir(parents=True,exist_ok=True)
++    np=ROOT/'package/npu'
++    audio=ROOT/'package/audio'
++    script=tree.joinpath('components.toml').resolve(strict=True).parent/'scripts'
++    cfg=runpy.run_path(str(ROOT/'scripts/build-tb321fu-audio.py'))
++    # Match the 0028 BOE kernel even outside the kernel build wrapper.
++    os.environ.setdefault('UNIXNU_XNU_ARCH','arm64e')
++    os.environ.setdefault('UNIXNU_IOS_VERSION','27.0')
++    cpp=cfg['helper']('npu_cpp',script/'build-sheng-source-drivers.py')
++    target=cfg['helper']('npu_target',script/'kernel_target.py')
++    assert target.TRIPLE=='arm64e-apple-ios27.0',target.TRIPLE
++    cfg['compile_command'].__globals__['TARGET']=target.TRIPLE
++    objs=[]
++    for name in ('CdspFirmware.c','CdspLink.c','CdspEdge.c','CdspPas.c','CdspProof.c','CdspControl.c','CdspProcess.c','CdspDomain.cpp','CdspBoard.cpp','CdspService.cpp'):
++        iscpp=name.endswith('.cpp')
++        src=np/name
++        key='RECORD_CPP' if iscpp else 'RECORD_BSD' if name=='CdspControl.c' else 'RECORD_C'
++        record=json.loads((tree/cfg[key].relative_to(ROOT)).read_text().strip().rstrip(','))
++        dest=output/(src.stem+'.o')
++        if iscpp:
++            cmd=cpp.compile_command(record,src,dest,['-I',str(audio),'-I',str(np),
++                '-I',str(ROOT/'package/video/iris/include'),'-I',str(tree/'kits/ArmSmmu4K')],[])
++            cmd=['--target='+target.TRIPLE if x.startswith('--target=') else x for x in cmd]
++            cmd+=['-DXNU_TARGET_OS_OSX=1','-Wno-unused-parameter','-Wno-implicit-fallthrough','-Wno-missing-designated-field-initializers','-Wno-sign-compare','-Wno-missing-field-initializers']
++        else:
++            cmd=cfg['compile_command'](record,src,dest,[audio,np],['-mgeneral-regs-only'])
++        p=subprocess.run(cmd,cwd=record['directory'],capture_output=True,text=True)
++        if p.returncode:raise SystemExit((p.stdout+p.stderr)[-12000:])
++        target.check_object(dest.read_bytes(),name)
++        print('PASS',name,target.TRIPLE)
++        objs.append(dest)
++    archive=output/'libTb321fuCdsp.a'
++    tmp=output/'cdsp-new.a'
++    if tmp.exists():raise SystemExit('Unexpected output file')
++    subprocess.run(['llvm-ar','rcsD',tmp,*objs],check=True)
++    check=subprocess.check_output(['llvm-nm','--defined-only',tmp])
++    for name in ('boe_board_request','boe_board_bind','boe_cdsp_open','boe_rpc_finish_open','boe_cdsp_create','boe_cdsp_dispatch','boe_cdsp_challenge','boe_pas_auth','boe_cdsp_publish','boe_cdsp_start','boe_cdsp_withdraw','boe_cdsp_inspect','boe_cdsp_connect','boe_rpc_submit','boe_rpc_collect'):
++        assert ('_'+name).encode() in check
++    tmp.replace(archive)
++    print('PASS standalone archive, CDSP owner included, link against board SMEM/SMP2P/GLINK/MDT and SMMU objects',hashlib.sha256(archive.read_bytes()).hexdigest())
++if __name__=='__main__':main()
+diff --git a/tests/npu/board.py b/tests/npu/board.py
+new file mode 100755
+index 0000000..a48181d
+--- /dev/null
++++ b/tests/npu/board.py
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: BOE .184 DT and Linux qcom_q6v5_pas named read-only resource records.
++# Read resource fields using split BTF metadata. No instruction decoding or device access.
++from pathlib import Path
++from tempfile import TemporaryDirectory
++import argparse,hashlib,struct,subprocess as sp
++def run(*args):
++    return sp.check_output([str(a) for a in args],timeout=30)
++def pin(p,h):
++    if hashlib.sha256(p.read_bytes()).hexdigest()!=h:
++        raise ValueError('Wrong .184 input: '+p.name)
++def check(dt,module):
++    assert __debug__
++    pin(dt,'4f0a8fc5338a78bdf5692259507a21f2c4c4c1bcb039f65159f35ad16c440aa2')
++    pin(module,'b7e2fd9f56dc0bc33017a1399eb71ecee5bb13d8d7eda680330c3fc0d9109e19')
++    def ints(node,key):
++        return [int(v,16) for v in run('fdtget','-t','x',dt,node,key).split()]
++    def string(node,key):
++        return run('fdtget','-t','s',dt,node,key).decode().strip()
++    def props(node):
++        return run('fdtget','-p',dt,node).decode().split()
++    cd='/soc/remoteproc-cdsp@32300000'
++    sm='/soc/qcom,smp2p-cdsp'
++    assert string(cd,'compatible')=='qcom,pineapple-cdsp-pas'
++    assert string(cd,'status') in ('ok','okay')
++    assert string(cd,'clock-names')=='xo' and ints(cd,'clocks')==[0x2d,0]
++    assert string(cd,'interconnect-names')=='rproc_ddr crypto_ddr'
++    for rail,ph in [('cx',0x30),('mx',0x34),('nsp',0xbd)]:
++        assert ints(cd,rail+'-supply')==[ph] and ints(cd,rail+'-uV-uA')==[384,100000]
++    regions=ints(cd,'memory-region')
++    for idx,(name,base,sz) in enumerate([('cdsp_region',0x9ca00000,0x1400000),('q6_cdsp_dtb_region',0x9de00000,0x80000)]):
++        node='/reserved-memory/'+name+'@'+format(base,'x')
++        assert ints(node,'reg')==[0,base,0,sz] and ints(node,'phandle')==[regions[idx]]
++        assert 'no-map' in props(node)
++    assert ints(sm,'qcom,smem')==[94,432] and ints(sm,'qcom,remote-pid')==[5]
++    sid=ints(sm+'/slave-kernel','phandle')[0]
++    assert ints(cd,'interrupts-extended')[4:]==[sid,0,0,sid,2,0,sid,1,0,sid,3,0]
++    assert string(cd,'interrupt-names')=='wdog fatal handover ready stop-ack'
++    assert ints(cd,'qcom,smem-states')==ints(sm+'/master-kernel','phandle')+[0]
++    assert ints(cd+'/glink-edge','mboxes')[1:]==[6,0] and ints(sm,'mboxes')[1:]==[6,2]
++    for index in range(1,10):
++        cb='/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb'+str(index)
++        assert ints(cb,'pd-type')==[1 if index==1 else 6 if index==9 else 7]
++        assert ('qcom,secure-context-bank' in props(cb))==(index==9)
++        assert string(cb,'label')=='cdsprpc-smd' and 'dma-coherent' in props(cb)
++        assert ints(cb,'iommus')==[0x51,0x1960+index,0,0x51,0xc00+index,32,0x51,0x19c0+index,0]
++        assert ints(cb,'qcom,iommu-dma-addr-pool')==[0x10000000,0xf0000000]
++    with TemporaryDirectory() as name:
++        t=Path(name)
++        run('llvm-objcopy','--dump-section=.BTF='+str(t/'btf'),'--dump-section=.rodata='+str(t/'ro'),module,t/'module')
++        b=(t/'btf').read_bytes()
++        data=(t/'ro').read_bytes()
++    hdr=struct.unpack_from('<HBB5I',b)
++    assert hdr[:3]==(0xeb9f,1,0)
++    strings=b[hdr[3]+hdr[6]:]
++    off=b.index(struct.pack('<II',0x04000017,104),hdr[3])-4
++    start=struct.unpack_from('<I',b,off)[0]
++    assert strings.startswith(b'adsp_data\0')
++    fields={}
++    for i in range(23):
++        k,_,bits=struct.unpack_from('<III',b,off+12+12*i)
++        if k>=start:
++            assert bits%8==0
++            fields[strings[k-start:].split(b'\0')[0].decode()]=bits//8
++    assert [fields['pas_id'],fields['dtb_pas_id']]==[24,28]
++    entries={}
++    for row in run('llvm-nm','-S',module).decode().splitlines():
++        tokens=row.split()
++        if len(tokens)==4 and tokens[3] in ('pineapple_adsp_resource','pineapple_cdsp_resource'):
++            addr=int(tokens[0],16)
++            assert tokens[2]=='r' and int(tokens[1],16)==104
++            entries[tokens[3]]=tuple(struct.unpack_from('<I',data,addr+fields[k])[0] for k in ('pas_id','dtb_pas_id'))
++    assert entries=={'pineapple_adsp_resource':(1,36),'pineapple_cdsp_resource':(18,37)}
++    print('PASS .184 CDSP PAS 18/37, distinct ADSP 1/36, memory, supplies, XO, SMP2P, GLINK and nine compute CB descriptions')
++if __name__=='__main__':
++    args=argparse.ArgumentParser()
++    args.add_argument('dt',type=Path)
++    args.add_argument('module',type=Path)
++    a=args.parse_args()
++    check(a.dt,a.module)
+diff --git a/tests/npu/edge.h b/tests/npu/edge.h
+new file mode 100644
+index 0000000..bf982a9
+--- /dev/null
++++ b/tests/npu/edge.h
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: synthetic .184 APPS/CDSP fixture built with the project's SMEM,
++ * SMP2P and GLINK code. Caller in service.cpp supplies the simulated peer.
++ */
++#pragma once
++extern "C" {
++#include "CdspEdge.h"
++}
++alignas(4096) static uint32_t arena[0x40000/4];
++alignas(4096) static uint8_t page[4096];
++static uint32_t copy[sizeof arena/4];
++static QcomSmem smem={(uint8_t *)arena,sizeof arena};
++static const unsigned toc=sizeof arena-4096;
++static const unsigned first=toc+32;
++static const unsigned other=first+48;
++static QcomSmp2p slave,master;
++static BoeBoot boot;
++static BoeEdge edge;
++static QcomGlink peer;
++static uint8_t intents[512];
++static unsigned kicks,requests;
++static bool leaseValid,drop,fixture;
++static int lease(void *) {return leaseValid;}
++static int syncPage(void *,int) {return 0;}
++static void ring(void *,unsigned client,unsigned signal) {
++    assert(leaseValid && client==6 && !signal);
++    kicks++;
++}
++static BoeLease owner={nullptr,lease,ring};
++static BoePort port={nullptr,5,0x93,9,BOE_HVX,0x210000000ull,page,nullptr,syncPage};
++static void put(unsigned at,uint32_t val) {qcom_smem_write32(&smem,at,val);}
++static void partition(unsigned pos,unsigned base,uint32_t pid) {
++    put(pos,base);put(pos+4,0x10000);put(pos+12,pid<<16);put(pos+16,64);
++    put(base,0x54525024);put(base+4,pid<<16);put(base+8,0x10000);
++    put(base+12,32);put(base+16,0x10000);
++}
++static uint32_t *item(QcomSmemPartition *p,int id,unsigned n) {
++    uint32_t at,len;
++    assert(qcom_smem_alloc(&smem,p,id,n)==0);
++    assert(qcom_smem_find(&smem,p,id,&at,&len)==0 && len==n);
++    return &arena[at/4];
++}
++static uint32_t *desc;
++static void prepare() {
++    memset(arena,0,sizeof arena);memset(page,0,sizeof page);
++    memset(&edge,0,sizeof edge);
++    memset(&boot,0,sizeof boot);
++    memset(&peer,0,sizeof peer);
++    boot.acquired=boot.ready=1;
++    leaseValid=true;drop=false;fixture=false;kicks=requests=0;
++    put(toc,0x434f5424);put(toc+4,1);put(toc+8,2);
++    partition(first,0x1000,5);partition(other,0x20000,2);
++    QcomSmemPartition p;
++    assert(qcom_smem_partition(&smem,0,5,&p)==0);
++    qcom_smp2p_init_out(&slave,item(&p,94,QCOM_SMP2P_ITEM_BYTES),5,0);
++    qcom_smp2p_init_out(&master,item(&p,432,QCOM_SMP2P_ITEM_BYTES),0,5);
++    assert(qcom_smp2p_add_entry(&slave,"slave-kernel")==0);
++    assert(qcom_smp2p_add_entry(&master,"master-kernel")==0);
++    assert(qcom_smp2p_update(&slave,0,2,2)==1);
++    desc=item(&p,478,32);
++    item(&p,479,0x4000);item(&p,480,0x4000);
++}
++static void probe(int expected) {
++    memcpy(copy,arena,sizeof arena);
++    BoeEdgeView v;
++    assert(boe_cdsp_inspect(&smem,&v)==expected);
++    assert(!memcmp(copy,arena,sizeof arena));
++    if (expected) assert(!v.in && !v.tx && !v.desc);
++}
++static void checkProbe() {
++    prepare();probe(BOE_OK);
++    put(other,0x8000);probe(BOE_INVALID);put(other,0x20000);
++    put(first+12,2<<16);probe(BOE_DOWN);put(first+12,5<<16);
++    put(0x1020+4,0xfffffff0);probe(BOE_INVALID);
++    prepare();
++    put(0x1020,0xa5a5|(432<<16));probe(BOE_INVALID);
++    prepare();slave.out[2]=2;probe(BOE_DOWN);
++    prepare();qcom_smp2p_update(&slave,0,2,0);probe(BOE_WAIT);
++    qcom_smp2p_update(&slave,0,3,3);probe(BOE_DOWN);
++    qcom_smp2p_update(&slave,0,15,10);probe(BOE_DOWN);
++    prepare();qcom_smp2p_update(&master,0,1,1);probe(BOE_DOWN);
++    prepare();desc[3]=5;probe(BOE_INVALID);
++    desc[3]=0x4000;probe(BOE_INVALID);
++    desc[3]=0;desc[0]=8;
++    assert(boe_cdsp_connect(&edge,&smem,&boot,&owner,&port)==BOE_BUSY && desc[0]==8);
++    desc[0]=0;leaseValid=false;
++    assert(boe_cdsp_connect(&edge,&smem,&boot,&owner,&port)==BOE_INVALID);
++    leaseValid=true;auto bad=port;bad.page=(uint8_t *)arena;
++    assert(boe_cdsp_connect(&edge,&smem,&boot,&owner,&bad)==BOE_INVALID);
++    assert(!edge.boot && !kicks);
++    puts("PASS RAM-only CDSP edge: read-only SMEM, separate ADSP, overlap, corruption, readiness, shutdown, FIFO and lease checks");
++}
++#include "process.h"
++static void answer(void *,QcomGlinkChannel *ch,const uint8_t *msg,uint32_t len) {
++    BoeMessage m;
++    assert(len==sizeof m);
++    memcpy(&m,msg,sizeof m);
++    if (m.sc!=BOE_SC) {emulate(ch,m);return;}
++    assert(m.handle==0x93 && m.dma==port.iova);
++    requests++;
++    if (drop) return;
++    BoeInput in;BoeOutput out;
++    memcpy(&in,page+BOE_INPUT,sizeof in);
++    assert(boe_reference(&in,&out)==0);
++    if (fixture) out.backend=BOE_HVX; // Injected success path, only in host test.
++    memcpy(page+BOE_OUTPUT,&out,sizeof out);
++    BoeResponse reply={m.context,0,0};
++    assert(qcom_glink_send(&peer,ch,&reply,sizeof reply)==0);
++}
++static void connectPeer() {
++    prepare();
++    BoeEdgeView v;
++    assert(boe_cdsp_inspect(&smem,&v)==0);
++    QcomGlinkFifo tx={desc+3,desc+2,v.rx,v.rxBytes},rx={desc+1,desc,v.tx,v.txBytes};
++    qcom_glink_init(&peer,tx,rx,nullptr,nullptr);
++    QcomGlinkClient callbacks={nullptr,answer};
++    assert(qcom_glink_channel(&peer,BOE_RPC_CHANNEL,128,4,intents,&callbacks,nullptr,0));
++    assert(qcom_glink_poll(&peer)>=0);
++    auto queued=desc[3];
++    memcpy(copy,arena,sizeof arena);
++    assert(boe_cdsp_connect(&edge,&smem,&boot,&owner,&port)==0 && desc[3]==queued);
++    assert(boe_cdsp_connect(&edge,&smem,&boot,&owner,&port)==BOE_INVALID);
++    for (unsigned i=0;i<16;i++) {
++        assert(qcom_glink_poll(&peer)>=0 && boe_cdsp_pump(&edge)>=0);
++    }
++    assert(!memcmp(copy+0x20000/4,arena+0x20000/4,0x10000));
++    assert(edge.wire.up && kicks && !requests);
++}
+diff --git a/tests/npu/linked.py b/tests/npu/linked.py
+new file mode 100755
+index 0000000..1317029
+--- /dev/null
++++ b/tests/npu/linked.py
+@@ -0,0 +1,35 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: TB321FU 0028 native and prelinked maps, Dev2 entry points.
++"""Check static linkage in an unsealed native XNU and the resulting fileset."""
++from pathlib import Path
++import argparse, subprocess
++
++def names(file):
++    out=subprocess.check_output(['llvm-nm','--defined-only','-j',file],timeout=90)
++    return set(out.decode().splitlines())
++
++def verify(candidate):
++    required={'_boe_'+x for x in (
++        'board_bind','board_request','cdsp_publish','cdsp_withdraw','cdsp_connect','cdsp_start',
++        'cdsp_stop','cdsp_open','cdsp_create','cdsp_challenge','cdsp_dispatch','pas_auth','pas_start',
++        'pas_stop','pas_copy','rpc_request_open','rpc_finish_open','rpc_submit','rpc_collect')}
++    required.update('_sysctl__kern_tb321fu_cdsp'+suffix for suffix in ('','_error','_replies'))
++    required.update(['_qcom_iris_mmu_map','_qcom_iris_mmu_disable','_sm8550_apps_smmu_route',
++                     '_sm8550_apps_smmu_unroute','_boe_flip_live','_boe_flip_home','_boe_flip_quiet'])
++    blocked={'_boe_reference','_boe_loop_open','_boe_vectors','_boeChooseTestBackend'}
++    for name in ('native-184.macho','kernel.macho'):
++        file=candidate/name
++        actual=names(file)
++        if required-actual or blocked&actual or not any('boe_domain_prepare' in x for x in actual):
++            raise ValueError((name,sorted(required-actual),sorted(blocked&actual)))
++        binary=file.read_bytes()
++        for key in (b'boe29/cdsp.mbn',b'boe29/cdsp_dtb.mbn',b'boe29/fastrpc_shell_3',
++                    b'boe29/libboe_dense_skel.so',b'Tb321fuCdsp',b'tb321fu_motion',b'boe-pd\0',b'boe-c2\0'):
++            if key not in binary:
++                raise ValueError((name,key))
++        print('PASS',name,'checked',len(required)+1,'entry points, four payload paths and previous features')
++if __name__=='__main__':
++    cli=argparse.ArgumentParser()
++    cli.add_argument('candidate',type=Path)
++    verify(cli.parse_args().candidate)
+diff --git a/tests/npu/pas.c b/tests/npu/pas.c
+new file mode 100644
+index 0000000..60cbb13
+--- /dev/null
++++ b/tests/npu/pas.c
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: CdspPas firmware lifecycle. No SCM or device calls in this test. */
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "CdspPas.h"
++#include "QcomScm.h"
++static uint8_t meta[8192],ram[0x80000],src[128];
++static int callCount,failAt,failCode;
++static unsigned trace[12];
++static int prepare(void *ctx,unsigned i,const uint8_t *b,size_t n,uint64_t *pa) {
++    assert(ctx==meta && meta==b && n==2048 && i<2);
++    *pa=0x12345000u+4096*i;return 0;
++}
++static int command(void *ctx,uint32_t c,uint32_t args,uint64_t id,uint64_t a,uint64_t b) {
++    assert(ctx==meta && (id==18 || id==37) && callCount<12);
++    unsigned role=id==18;
++    if (c==QCOM_SCM_PAS_INIT_IMAGE) assert(args==130 && a==0x12345000u+4096*role && !b);
++    else if (c==QCOM_SCM_PAS_MEM_SETUP) assert(args==3 && a==(role?0x9ca00000u:0x9de00000u) && b==16384);
++    else assert((c==5 || c==6) && args==1 && !a && !b);
++    trace[callCount++]=(unsigned)id*100+c;
++    return callCount==failAt?failCode:0;
++}
++int main(void) {
++    for (int step=0;step<=8;step++) {
++        BoePas p={meta,prepare,command,0,0,0};
++        callCount=0;failAt=step;failCode=1;
++        assert(boe_pas_start(&p,0));
++        assert(boe_pas_auth(&p,1,meta,2048,16384));
++        assert(boe_pas_auth(&p,0,meta,2048,16385));
++        assert(boe_pas_auth(&p,0,meta,2048,0x81000));
++        for (unsigned i=0;i<2;i++) {
++            if (boe_pas_auth(&p,i,meta,2048,16384) || boe_pas_start(&p,i)) break;
++        }
++        if (step==0 || step>6) {
++            assert(p.initialized==3 && p.started==3);
++            assert(boe_pas_stop(&p,0));
++        }
++        for (int i=1;i>=0;i--) {
++            if (boe_pas_stop(&p,i)) {
++                assert((step==7 || step==8) && p.initialized && (p.started&(1u<<i)));
++                assert(!boe_pas_stop(&p,i));
++            }
++        }
++        assert(!p.started && !p.initialized && !p.uncertain);
++        const unsigned normal[]={3701,3702,3705,1801,1802,1805,1806,3706};
++        assert(!memcmp(trace,normal,(step?step:8)*sizeof(unsigned)));
++    }
++    BoePas p={meta,prepare,command,0,0,0};
++    callCount=0;failAt=1;failCode=-1;
++    assert(boe_pas_auth(&p,0,meta,2048,16384) && p.uncertain && boe_pas_stop(&p,0) && callCount==1);
++    for (unsigned i=0;i<sizeof src;i++) src[i]=(uint8_t)(i+2);
++    for (size_t align=0;align<8;align++)
++        for (size_t n=0;n<=sizeof src;n++) {
++            memset(ram,1,256);
++            assert(!boe_pas_copy(ram,0,8+align,src,n,31));
++            assert(!memcmp(ram+8+align,src,n));
++            assert(ram[7+align]==1 && ram[8+align+n+31]==1);
++            for (size_t j=0;j<31;j++) assert(!ram[8+align+n+j]);
++        }
++    assert(boe_pas_copy(ram,0,sizeof ram-1,src,1,1));
++    assert(boe_pas_copy(ram,0,0,src,SIZE_MAX,1));
++    assert(boe_pas_copy(ram,0,SIZE_MAX,src,1,0));
++    puts("PASS simulated PAS 37 -> 18, init/setup/reset/stop fault injection, lost ownership, 1032 alignment and zero-fill cases");
++}
+diff --git a/tests/npu/pas.py b/tests/npu/pas.py
+new file mode 100755
+index 0000000..c95ee18
+--- /dev/null
++++ b/tests/npu/pas.py
+@@ -0,0 +1,13 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: tests/npu/run.py. Host-side fake SCM tests.
++from pathlib import Path
++import subprocess,tempfile
++d=Path(__file__).resolve().parents[2]
++with tempfile.TemporaryDirectory() as t:
++    for cc in ('clang','gcc'):
++        out=Path(t)/'pas'
++        subprocess.run([cc,'-std=c11','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
++            '-fno-sanitize-recover=all','-no-pie','-I',d/'package/npu','-I',d/'package/audio',
++            d/'package/npu/CdspPas.c',Path(__file__).with_suffix('.c'),'-o',out],check=True,timeout=60)
++        subprocess.run([out],check=True,timeout=30)
+diff --git a/tests/npu/process.h b/tests/npu/process.h
+new file mode 100644
+index 0000000..d88d917
+--- /dev/null
++++ b/tests/npu/process.h
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: CdspProcess.h. Local GLINK simulation, never an inference backend.
++#pragma once
++extern "C" {
++#include "CdspProcess.h"
++}
++alignas(4096) static uint8_t mail[BOE_MAIL_BYTES],skel[BOE_SKEL_BYTES];
++static BoeProcess process;
++static BoeFiles files={0x220000000ull,0x230000000ull,0x240000000ull,mail,skel,nullptr,syncPage};
++static unsigned turns,failure;
++static unsigned readWord(const uint8_t *p) {unsigned n;memcpy(&n,p,4);return n;}
++static void field(uint8_t *p,unsigned &n,const void *data,unsigned size) {
++    memcpy(p+n,&size,4);n+=4;
++    if (!data) return;
++    n=(n+7)&~7u;
++    memcpy(p+n,data,size);n+=size;
++}
++static void emulate(QcomGlinkChannel *ch,const BoeMessage &m) {
++    BoeResponse reply={m.context,0,0};
++    assert((m.context&65535)==(m.sc==BOE_NEXT?0x201u:0x101u));
++    assert(m.dma==(m.sc==BOE_NEXT?files.dma:port.iova));
++    BoeOpenMeta meta;
++    memcpy(&meta,m.sc==BOE_NEXT?mail:page,sizeof meta);
++    if (m.sc==BOE_CREATE) {
++        assert(m.handle==1 && !m.client && !turns && meta.arg[0].len==24);
++        assert(meta.page[2].address==files.shell && meta.page[2].bytes==BOE_SHELL_MAP);
++        assert(readWord(page+640)==port.client && readWord(page+648)==BOE_SHELL_BYTES);
++        assert(!readWord(page+656) && !readWord(page+660));
++        if (failure==1) reply.status=1;
++    } else if (m.sc==BOE_LISTEN) {
++        assert(m.handle==7 && m.client==(int)port.client);
++        if (failure==2) return;
++    } else if (m.sc==BOE_NEXT) {
++        assert(m.handle==7 && m.tid==2 && meta.arg[3].len==BOE_NEXT_BYTES);
++        auto *req=mail+33664;
++        unsigned n=0,sc=0,fd[2]={1,BOE_SKEL_BYTES};
++        if (turns==0) {
++            sc=0x00030100;
++            const char name[]="libboe_dense_skel.so";
++            field(req,n,fd,4);field(req,n,name,sizeof name);field(req,n,"rb",3);
++            field(req,n,nullptr,4);
++        } else if (turns==1) {
++            assert(readWord(mail+644)==0 && readWord(mail+776)==1);
++            sc=0x04010200;
++            field(req,n,fd,sizeof fd);field(req,n,nullptr,8);field(req,n,nullptr,BOE_SKEL_BYTES);
++        } else {
++            assert(readWord(mail+644)==0 && readWord(mail+776)==BOE_SKEL_BYTES &&
++                   !memcmp(mail+792,skel,BOE_SKEL_BYTES));
++            ++turns;return;
++        }
++        unsigned info[4]={++turns,1,sc,n};
++        if (failure==3) info[3]=~0u;
++        memcpy(mail+33536,info,sizeof info);
++    } else {
++        assert(m.sc==BOE_OPEN_SC && m.handle==8 && m.client==(int)port.client);
++        assert(!strcmp((char *)page+BOE_OPEN_NAME,"boe_dense"));
++        uint32_t result[2]={failure==4?7u:0x93u,failure==5?1u:0u};
++        if (failure==6) return;
++        memcpy(page+BOE_OPEN_OUT,result,sizeof result);
++    }
++    assert(!qcom_glink_send(&peer,ch,&reply,sizeof reply));
++}
++static void checkListener() {
++    auto &p=process;
++    memset(&p,0,sizeof p);p.files=files;
++    unsigned n=0,written=0;
++    uint32_t fd[2]={1,BOE_SKEL_BYTES};
++    const char name[]="libboe_dense_skel.so";
++    field(p.packet,n,fd,4);
++    field(p.packet,n,name,sizeof name);
++    field(p.packet,n,"rb",3);
++    field(p.packet,n,nullptr,4);
++    const auto call=[&](unsigned size) {
++        return boe_cdsp_dispatch(&p,1,0x00030100,size,mail,&written);
++    };
++    for (unsigned i=0;i<n;i++) assert(call(i)>0 && !written && !p.opened);
++    assert(call(BOE_NEXT_BYTES+1)>0 && !written);
++    p.packet[16]='/';assert(call(n)==39 && !p.opened && !written);
++    p.packet[16]='l';p.packet[48]='w';assert(call(n)==39 && !p.opened && !written);
++    p.packet[48]='r';assert(!call(n) && p.opened && written==12);
++    unsigned k=0;
++    field(p.packet,k,fd,sizeof fd);field(p.packet,k,nullptr,8);
++    field(p.packet,k,nullptr,BOE_NEXT_BYTES);
++    assert(boe_cdsp_dispatch(&p,1,0x04010200,k,mail,&written)==6 && !written && !p.reads);
++    for (unsigned i=0;i<128;i++) {
++        memset(p.packet,i,sizeof p.packet);
++        assert(boe_cdsp_dispatch(&p,1,0x04010200,sizeof p.packet,mail,&written)>0 && !written);
++    }
++    puts("PASS host listener rejects truncated reads, wrong name, write mode, oversized and malformed arguments");
++}
+diff --git a/tests/npu/run.py b/tests/npu/run.py
+new file mode 100755
+index 0000000..8d90cca
+--- /dev/null
++++ b/tests/npu/run.py
+@@ -0,0 +1,57 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: local .184 host fixtures, LLVM Hexagon toolchain, BOE tensor contract.
++import argparse, hashlib, os, struct, subprocess as sp, tempfile
++from pathlib import Path
++D=Path(__file__).resolve().parents[2]
++A=D/'package/audio'
++N=D/'package/npu'
++APP=D/'apps/boe-npu'
++T=D/'tests/npu'
++def run(*args):
++    return sp.check_output([str(v) for v in args],cwd=D,timeout=90)
++def build(dest,tmp):
++    so=dest/'libboe_dense_skel.so'
++    flags=['-target','hexagon-unknown-elf','-mcpu=hexagonv75','-mhvx','-mhvx-length=128B','-O3',
++           '-Wall','-Wextra','-Werror','-ffreestanding','-fvisibility=hidden','-fPIC']
++    unit=tmp/'Hexagon.o'
++    run('clang',*flags,'-c',N/'Hexagon.c','-o',unit)
++    run('ld.lld','-shared','-soname',so.name,'-z','noexecstack',unit,'-o',tmp/so.name)
++    result=(tmp/so.name).read_bytes()
++    assert result[:6]==b'\x7fELF\x01\x01' and struct.unpack_from('<HH',result,16)==(3,164)
++    assert struct.unpack_from('<I',result,36)[0]==0x75
++    imports={i.split()[-1] for i in run('llvm-nm','--dynamic','-u',tmp/so.name).splitlines()}
++    assert imports=={b'qurt_hvx_try_lock',b'qurt_hvx_unlock'},imports
++    assert b'boe_dense_skel_invoke' in run('llvm-nm','--dynamic','-g',tmp/so.name)
++    assert b'NEEDED' not in run('llvm-readelf','-d',tmp/so.name)
++    asm=run('llvm-objdump','-d','--mcpu=hexagonv75','--mattr=+hvxv75,+hvx-length128b',tmp/so.name)
++    assert b'vmpy' in asm and b'vmem' in asm and b'vadd' in asm
++    if so.exists():assert result==so.read_bytes(),'different DSP build; choose a new output'
++    else:so.write_bytes(result)
++    print('PASS v75 HVX build: vector multiply, add and memory instructions, only QuRT HVX lock/unlock imports, SHA256',hashlib.sha256(result).hexdigest())
++def main():
++    p=argparse.ArgumentParser()
++    p.add_argument('--out',type=Path,required=True)
++    p.add_argument('--firmware',type=Path,required=True,help='Private directory containing verified joined .184 images')
++    opts=p.parse_args()
++    out=opts.out.resolve()
++    assert __debug__ and D not in out.parents and D!=out
++    out.mkdir(parents=True,exist_ok=True)
++    fw=[opts.firmware.resolve()/i for i in ('cdsp_dtb.mbn','cdsp.mbn')]
++    expected=['c870f2f952ebf008ec53456dbe402f4ffc6df009b9a31005f09435b9c7925dce','daf7681034bbca054774de26d549a6fa48b363954db0d33a123bd60d944e451e']
++    assert all(p.is_file() and not p.is_symlink() for p in fw)
++    assert [hashlib.sha256(p.read_bytes()).hexdigest() for p in fw]==expected
++    with tempfile.TemporaryDirectory() as temp:
++        tmp=Path(temp)
++        build(out,tmp)
++        files=[A/'QcomMdt.c',A/'QcomGlink.c',N/'CdspFirmware.c',N/'CdspLink.c',N/'Reference.c',
++               N/'Hexagon.c',APP/'TransportTest.c',T/'test.c']
++        for compiler in ['clang','gcc']:
++            prog=tmp/'host'
++            run(compiler,'-std=c11','-Werror','-Wall','-Wextra','-O2','-no-pie',
++                '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',N,'-I',A,'-I',APP,*files,'-o',prog)
++            data=run(prog,*fw).decode()
++            assert data.count('PASS')==3
++            print(data,end='')
++            print('PASS',compiler,'ASan+UBSan (host only)')
++if __name__=='__main__':main()
+diff --git a/tests/npu/runtime.py b/tests/npu/runtime.py
+new file mode 100755
+index 0000000..578759c
+--- /dev/null
++++ b/tests/npu/runtime.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: local .184 OTA dsp and vendor_dlkm partitions and LLVM ELF metadata.
++"""Check pinned private inputs without executing any firmware or opening a device."""
++import argparse, hashlib, re, struct, subprocess as sp
++from pathlib import Path
++
++def run(*args):
++    return sp.check_output(args,timeout=30).decode()
++
++def check(shell,module,operator):
++    if not __debug__:
++        raise RuntimeError('Use assertions')
++    def verified(path,expected):
++        assert path.is_file() and not path.is_symlink()
++        data=path.read_bytes()
++        assert hashlib.sha256(data).hexdigest()==expected,path.name
++        return data
++    original=verified(shell,'f4d6c19ab6fb78b9b7ee483f084d4616591580818f1aa70614b7adcf283b1de5')
++    verified(module,'89d88b7c814883a639cb1da47690667e909b2bdd8c2b170a0d2be7cae699a4b2')
++    assert len(original)==1307608 and shell.name=='fastrpc_shell_3'
++    assert operator.is_file() and not operator.is_symlink()
++    obj=operator.read_bytes()
++    assert len(obj)==5228 and struct.unpack_from('<I',obj,36)[0]==0x75
++    for binary in [original,obj]:
++        assert binary[:6]==b'\x7fELF\x01\x01' and struct.unpack_from('<HH',binary,16)==(3,164)
++        start=struct.unpack_from('<I',binary,28)[0]
++        step,count=struct.unpack_from('<HH',binary,42)
++        assert step==32 and 0<count<=32 and start+count*step<=len(binary)
++        for i in range(count):
++            typ,off,_,_,size,total,flags,_=struct.unpack_from('<8I',binary,start+i*step)
++            if typ==1:
++                assert off+size<=len(binary) and total>=size and (flags&3)!=3
++    calls=run('llvm-objdump','-dr','--no-show-raw-insn',
++              '--disassemble-symbols=fastrpc_init_create_dynamic_process',module)
++    assert 'fastrpc_internal_invoke' in calls and '0x6040000' in calls and '0x500000' in calls
++    def symbols(file,flag):
++        return {a.split()[-1] for a in run('llvm-nm','-D',flag,file).splitlines() if a.strip()}
++    imports=symbols(operator,'-u')
++    assert imports=={'qurt_hvx_try_lock','qurt_hvx_unlock'} and imports<=symbols(shell,'--defined-only')
++    assert 'boe_dense_skel_invoke' in symbols(operator,'--defined-only')
++    asm=run('llvm-objdump','-d','--mcpu=hexagonv75','--mattr=+hvxv75,+hvx-length128b',
++            '--disassemble-symbols=boe_dense_skel_invoke',operator)
++    assert re.findall(r'\bcall\s+0x[0-9a-f]+ <([^>]+)>',asm)==[
++        'qurt_hvx_try_lock@plt','boe_vectors','qurt_hvx_unlock@plt']
++    assert not re.search(r'\bv\d+\s*=',asm)
++    print('PASS original .184 CDSP shell and FastRPC module, method 6, 5 MiB heap, V75 wrapper, lock and unlock exports')
++    print('PASS static inspection only. Module admission, HVX and Core ML execution are untested.')
++if __name__=='__main__':
++    parser=argparse.ArgumentParser()
++    for key in ('shell','module','operator'):
++        parser.add_argument(key,type=Path)
++    args=parser.parse_args()
++    check(args.shell,args.module,args.operator)
+diff --git a/tests/npu/service.cpp b/tests/npu/service.cpp
+new file mode 100644
+index 0000000..6f2fcd5
+--- /dev/null
++++ b/tests/npu/service.cpp
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: CdspService.cpp interfaces. Host-only single-thread IOKit lifecycle
++// and time model. No Darwin kernel, MMIO, physical DSP or Apple frameworks.
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include "edge.h"
++#include "CdspGate.h"
++using task_t=void *;
++using UInt32=uint32_t;
++using IOReturn=int;
++enum { kIOReturnSuccess, kIOReturnNotPermitted, kIOReturnBadArgument, kIOReturnOffline,
++       kIOReturnUnsupported, kIOReturnNoMemory, kIOReturnNoResources, kIOReturnNotReady,
++       kIOReturnBusy, kIOReturnIOError, kIOReturnTimeout };
++struct OSDictionary {};
++struct OSObject { virtual ~OSObject()=default; };
++struct IOExternalMethodDispatch {};
++struct IOExternalMethodArguments {
++    unsigned asyncWakePort,structureInputDescriptor,structureOutputDescriptor,scalarInputCount,scalarOutputCount;
++    const void *structureInput;
++    size_t structureInputSize;
++    void *structureOutput;
++    size_t structureOutputSize;
++};
++#define OSDeclareDefaultStructors(t)
++#define OSDefineMetaClassAndStructors(t,p)
++#define OSDynamicCast(t,obj) dynamic_cast<t *>(obj)
++static constexpr bool kOSBooleanTrue=true;
++struct IOUserClient;
++static unsigned published,locks;
++class IOService : public OSObject {
++public:
++    IOService *p=nullptr;
++    bool dead=false;
++    virtual bool start(IOService *) {return true;}
++    virtual void stop(IOService *) {}
++    virtual void free() {}
++    virtual IOReturn newUserClient(task_t,void *,UInt32,OSDictionary *,IOUserClient **) {return kIOReturnUnsupported;}
++    void registerService() {published++;}
++    bool init() {return true;}
++    void setProperty(const char *,bool) {}
++    bool attach(IOService *s) {p=s;return s!=nullptr;}
++    void detach(IOService *s) {assert(p==s);p=nullptr;}
++    bool isInactive() {return dead;}
++    void terminate() {if (!dead) {dead=true;stop(p);}}
++    void release() {free();delete this;}
++    IOService *getProvider() {return p;}
++};
++struct IOUserClient : IOService {
++    virtual bool initWithTask(task_t,void *,UInt32,OSDictionary *) {return true;}
++    virtual IOReturn clientClose()=0;
++    virtual IOReturn clientDied()=0;
++    virtual IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *)=0;
++};
++struct IOLock {bool held=false;};
++static bool allocFail;
++static IOLock *IOLockAlloc() {if (allocFail) return nullptr;locks++;return new IOLock;}
++static void IOLockFree(IOLock *l) {assert(!l->held && locks);--locks;delete l;}
++static bool IOLockTryLock(IOLock *l) {if (l->held) return false;l->held=true;return true;}
++static void IOLockLock(IOLock *l) {assert(IOLockTryLock(l));}
++static void IOLockUnlock(IOLock *l) {assert(l->held);l->held=false;}
++static task_t me=&edge;
++static task_t current_task() {return me;}
++static uint64_t clockMs;
++static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *n) {*n=t*1000000;}
++static uint64_t mach_absolute_time() {return clockMs;}
++static void (*reenter)();
++static void IOSleep(unsigned ms) {
++    clockMs+=ms;
++    if (reenter) {auto call=reenter;reenter=nullptr;call();}
++    assert(qcom_glink_poll(&peer)>=0);
++}
++static unsigned actualReplies;
++extern "C" void boe_cdsp_count_reply() {actualReplies++;}
++#include "CdspService.cpp"
++static IOService parent;
++static BoeInput input;
++static BoeOutput output;
++static IOUserClient *client;
++static IOExternalMethodArguments args;
++static IOReturn invoke(unsigned selector=0) {return client->externalMethod(selector,&args,nullptr,nullptr,nullptr);}
++static void checkBusy() {assert(invoke()==kIOReturnBusy);}
++static IOService *setup() {
++    connectPeer();
++    auto *s=boe_cdsp_publish(&parent,&edge);
++    assert(s && s->newUserClient(me,nullptr,0,nullptr,&client)==kIOReturnSuccess && client);
++    return s;
++}
++static void close(IOService *s) {
++    assert(client->clientDied()==kIOReturnSuccess);
++    assert(invoke()==kIOReturnNotPermitted);
++    client->release();
++    boe_cdsp_withdraw(s);
++    assert(!locks && edge.wire.retired);
++}
++int main() {
++    input.abi=BOE_ABI;input.ticket=1;input.x[0]=-3;input.w[0][9]=-17;input.b[9]=-7;
++    args={0,0,0,0,0,&input,sizeof input,&output,sizeof output};
++    for (int st=-20;st<40;st++) {
++        assert(boe_cdsp_permitted(st,29)==(st==1));
++        assert(boe_cdsp_permitted(st,2)==(st==29));
++        assert(boe_cdsp_permitted(st,4)==(st==7));
++        assert(boe_cdsp_permitted(st,3));
++        assert(!boe_cdsp_permitted(st,0) && !boe_cdsp_permitted(st,5));
++    }
++    puts("PASS manual gate at 60 states, no boot activation");
++    checkProbe();
++    checkListener();
++    const auto pause=[](void *){IOSleep(1);};
++    for (unsigned cb=0;cb<=10;cb++) {
++        uint16_t sids[]={uint16_t(0x1960+cb),uint16_t(0xc20+cb),uint16_t(0xc00+cb),uint16_t(0x19c0+cb)};
++        assert(boe_cdsp_sids(cb,sids,4)==(cb>=2 && cb<=8));
++        assert(boe_cdsp_route((uint64_t(cb)<<32)|0xfffff000)==(cb>=2 && cb<=8));
++        sids[1]=sids[2];assert(!boe_cdsp_sids(cb,sids,4));
++    }
++    port.handle=0;
++    for (failure=0;failure<=6;failure++) {
++        connectPeer();fixture=true;turns=0;
++        memset(&process,0,sizeof process);memset(skel,0xa5,sizeof skel);
++        assert(!boe_cdsp_publish(&parent,&edge));
++        assert(boe_rpc_submit(&edge.wire,&input,0,10)==BOE_DOWN);
++        auto invalid=files;invalid.shell=files.heap;
++        assert(boe_cdsp_create(&edge,&process,&invalid,pause,nullptr)==BOE_INVALID);
++        int rc=boe_cdsp_create(&edge,&process,&files,pause,nullptr);
++        if (!rc) rc=boe_cdsp_open(&edge,pause,nullptr);
++        if (failure) {assert(rc<0 && edge.wire.retired && !requests);continue;}
++        assert(!rc && edge.wire.port.handle==0x93);
++        assert(!boe_cdsp_challenge(&edge,pause,nullptr) && requests==2 && process.reads==1 && turns==3);
++        assert(boe_cdsp_open(&edge,pause,nullptr)<0);
++        auto *live=boe_cdsp_publish(&parent,&edge);
++        assert(live && !live->newUserClient(me,nullptr,0,nullptr,&client));
++        assert(invoke()==kIOReturnSuccess && output.y[9]==44);
++        close(live);assert(published==1 && actualReplies==1);published=actualReplies=0;
++    }
++    failure=0;port.handle=0x93;
++    puts("PASS simulated CDSP user PD, listener, read-only skeleton, remotectl1, two challenges, IOKit call and 6 forced failures");
++    connectPeer();fixture=true;
++    assert(boe_cdsp_challenge(&edge,[](void *){IOSleep(1);},nullptr)==0 && requests==2 && !actualReplies);
++    connectPeer();fixture=true;drop=true;
++    assert(boe_cdsp_challenge(&edge,[](void *){IOSleep(1);},nullptr)==BOE_WRONG && edge.wire.retired);
++    puts("PASS simulated challenge with two independent answers and silent-peer rejection");
++    connectPeer();
++    boot.ready=boot.acquired=0;
++    assert(!boe_cdsp_publish(&parent,&edge));
++    boot.ready=1;
++    assert(!boe_cdsp_publish(&parent,&edge));
++    boot.acquired=1;edge.wire.port.kind=BOE_LOOPBACK;
++    assert(!boe_cdsp_publish(&parent,&edge));
++    edge.wire.port.kind=BOE_HVX;
++    edge.wire.port.remotePid=2;
++    assert(!boe_cdsp_publish(&parent,&edge));
++    edge.wire.port.remotePid=5;
++    allocFail=true;
++    assert(!boe_cdsp_publish(&parent,&edge));
++    allocFail=false;
++    assert(!published && !locks);
++    auto *s=setup();
++    assert(published==1);
++    IOUserClient *invalid=nullptr;
++    assert(s->newUserClient(me,nullptr,1,nullptr,&invalid)==kIOReturnUnsupported);
++    assert(s->newUserClient(nullptr,nullptr,0,nullptr,&invalid)==kIOReturnNoResources);
++    me=&parent;assert(invoke()==kIOReturnNotPermitted);me=&edge;
++    assert(invoke(1)==kIOReturnBadArgument);
++    args.structureInputSize--;assert(invoke()==kIOReturnBadArgument);args.structureInputSize++;
++    args.structureOutputSize++;assert(invoke()==kIOReturnBadArgument);args.structureOutputSize--;
++    args.scalarInputCount=1;assert(invoke()==kIOReturnBadArgument);args.scalarInputCount=0;
++    args.asyncWakePort=1;assert(invoke()==kIOReturnBadArgument);args.asyncWakePort=0;
++    args.structureInputDescriptor=1;assert(invoke()==kIOReturnBadArgument);args.structureInputDescriptor=0;
++    args.structureOutputDescriptor=1;assert(invoke()==kIOReturnBadArgument);args.structureOutputDescriptor=0;
++    input.ticket=0;assert(invoke()==kIOReturnBadArgument);input.ticket=1;
++    assert(!requests);
++    // Inject a synthetic response tagged as the expected endpoint, test only.
++    fixture=true;
++    reenter=checkBusy;
++    assert(invoke()==kIOReturnSuccess && !reenter && requests==1 && output.y[9]==44);
++    assert(boe_reply(&output,input.ticket,BOE_HVX));
++    fixture=false;
++    assert(invoke()==kIOReturnIOError && !output.abi && edge.wire.retired);
++    assert(invoke()==kIOReturnOffline && requests==2);
++    close(s);
++    s=setup();
++    drop=true;
++    clockMs=0;
++    assert(invoke()==kIOReturnTimeout && clockMs==300 && edge.wire.retired && !output.abi);
++    assert(invoke()==kIOReturnOffline && requests==1);
++    close(s);
++    s=setup();
++    leaseValid=false;
++    assert(invoke()==kIOReturnOffline && !requests && edge.wire.retired);
++    close(s);
++    s=setup();
++    qcom_smp2p_update(&slave,0,1,1);
++    assert(invoke()==kIOReturnOffline && !requests && edge.wire.retired);
++    close(s);
++    s=setup();
++    s->terminate();
++    assert(invoke()==kIOReturnOffline && !requests);
++    close(s);
++    assert(actualReplies==1);
++    puts("PASS host-only IOService model: launch guards, owner, ABI, busy, injected reply, backend mismatch, 300 ms timeout, task death, detach");
++}
+diff --git a/tests/npu/service.py b/tests/npu/service.py
+new file mode 100755
+index 0000000..3a0cd49
+--- /dev/null
++++ b/tests/npu/service.py
+@@ -0,0 +1,26 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: tests/npu/run.py. Compile the real service against a small host test double.
++from pathlib import Path
++import subprocess as sp,tempfile
++d=Path(__file__).resolve().parents[2]
++n=d/'package/npu'
++a=d/'package/audio'
++app=d/'apps/boe-npu'
++with tempfile.TemporaryDirectory() as tmp:
++    t=Path(tmp)
++    for x in ['IOKit/IOLib.h','IOKit/IOService.h','IOKit/IOUserClient.h','libkern/c++/OSDictionary.h',
++              'libkern/libkern.h','kern/task.h','kern/clock.h']:
++        (t/x).parent.mkdir(parents=True,exist_ok=True)
++        (t/x).touch(exist_ok=False)
++    opts=['-Wall','-Wextra','-Werror','-O2','-fsanitize=address,undefined','-fno-sanitize-recover=all',
++          '-I',n,'-I',a,'-I',app]
++    sources=[n/'CdspLink.c',n/'CdspProof.c',n/'CdspProcess.c',n/'CdspEdge.c',a/'QcomGlink.c',a/'QcomSmem.c',a/'QcomSmp2p.c',n/'Reference.c']
++    objects=[]
++    for f in sources:
++        o=t/(f.stem+'.o')
++        sp.run(['clang','-std=c11',*opts,'-c',f,'-o',o],check=True,timeout=60)
++        objects.append(o)
++    sp.run(['clang++','-std=c++17',*opts,'-I',t,'-no-pie',Path(__file__).with_suffix('.cpp'),*objects,
++            '-o',t/'service'],check=True,timeout=60)
++    sp.run([t/'service'],check=True,timeout=30)
+diff --git a/tests/npu/strict.m b/tests/npu/strict.m
+new file mode 100644
+index 0000000..beaba2c
+--- /dev/null
++++ b/tests/npu/strict.m
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: CoreML/MLModel.h, BOE 0029 typed operator. For a future live service.
++// Pass the already compiled, trusted Dense29.mlmodelc. No diagnostic backends.
++#import "Dense29.h"
++#include <stdio.h>
++int main(int argc, const char *argv[]) {
++    @autoreleasepool {
++        if (argc!=2) return 64;
++        if (!boeDevicePresent()) {fprintf(stderr,"CDSP service unavailable\n");return 20;}
++        NSString *path=[NSString stringWithUTF8String:argv[1]];
++        if (!path || ![path.lastPathComponent isEqualToString:@"Dense29.mlmodelc"]) return 64;
++        NSError *error=nil;
++        MLModelConfiguration *cfg=[MLModelConfiguration new];
++        cfg.computeUnits=MLComputeUnitsCPUOnly;
++        MLModel *model=[MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:path]
++                                         configuration:cfg error:&error];
++        if (!model) return 21;
++        NSMutableDictionary *features=[NSMutableDictionary dictionary];
++        for (NSString *key in @[@"x",@"w",@"bias"]) {
++            NSInteger n=[key isEqualToString:@"w"]?1024:32;
++            MLMultiArray *v=[[MLMultiArray alloc] initWithShape:@[@(n)] dataType:MLMultiArrayDataTypeInt32 error:&error];
++            if (!v) return 22;
++            for (NSInteger i=0;i<n;i++) v[i]=@0;
++            if ([key isEqualToString:@"x"]) v[0]=@(-3);
++            else v[9]=[key isEqualToString:@"w"]?@(-17):@(-7);
++            features[key]=v;
++        }
++        id<MLFeatureProvider> in=[[MLDictionaryFeatureProvider alloc]initWithDictionary:features error:&error];
++        if (!in) return 23;
++        id<MLFeatureProvider> prediction=[model predictionFromFeatures:in error:&error];
++        if (!prediction) return 24;
++        MLMultiArray *v=[prediction featureValueForName:@"y"].multiArrayValue;
++        if (v.dataType!=MLMultiArrayDataTypeInt32 || ![v.shape isEqualToArray:@[@32]]) return 25;
++        for (NSInteger i=0;i<32;i++) if (v[i].intValue!=(i==9?44:0)) return 26;
++        puts("Dense29 result matched. Confirm dispatch with separate CDSP telemetry.");
++        return 0;
++    }
++}
+diff --git a/tests/npu/test-model.py b/tests/npu/test-model.py
+new file mode 100755
+index 0000000..99064b3
+--- /dev/null
++++ b/tests/npu/test-model.py
+@@ -0,0 +1,53 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: Core ML specification v3 subset for this fixture only.
++# Checks wire types with protobuf. Apple's compiler is still required on macOS.
++from pathlib import Path
++import sys,runpy
++from google.protobuf import descriptor_pb2,descriptor_pool,message_factory
++
++def model_type():
++    spec=descriptor_pb2.FileDescriptorProto(name='dense29-test.proto',package='test',syntax='proto3')
++    def msg(name,*fields):
++        m=spec.message_type.add(name=name)
++        for field,index,t,many in fields:
++            row=m.field.add(name=field,number=index,label=3 if many else 1)
++            if isinstance(t,str):
++                row.type=row.TYPE_MESSAGE
++                row.type_name='.test.'+t
++            else:row.type=t
++    msg('Array',('shape',1,3,True),('dataType',2,5,False))
++    msg('Type',('multiArrayType',5,'Array',False))
++    msg('Feature',('name',1,9,False),('type',3,'Type',False))
++    msg('Description',('input',1,'Feature',True),('output',10,'Feature',True))
++    msg('Custom',('className',10,9,False))
++    msg('Model',('specificationVersion',1,5,False),('description',2,'Description',False),('customModel',555,'Custom',False))
++    pool=descriptor_pool.DescriptorPool()
++    pool.Add(spec)
++    return message_factory.GetMessageClass(pool.FindMessageTypeByName('test.Model'))
++def check(cls,data):
++    m=cls.FromString(data)
++    m.DiscardUnknownFields()
++    assert m.SerializeToString(deterministic=True)==data
++    assert m.specificationVersion==3 and m.customModel.className=='TB321FUDense29'
++    def features(items):
++        return [(f.name,list(f.type.multiArrayType.shape),f.type.multiArrayType.dataType) for f in items]
++    assert features(m.description.input)==[('x',[32],131104),('w',[1024],131104),('bias',[32],131104)]
++    assert features(m.description.output)==[('y',[32],131104)]
++if __name__=='__main__':
++    assert __debug__
++    cls=model_type()
++    data=Path(sys.argv[1]).read_bytes()
++    assert runpy.run_path(str(Path(__file__).resolve().parents[2]/'apps/boe-npu/make-model.py'))['model']()==data
++    check(cls,data)
++    for change in ['shape','type','name','class','version']:
++        m=cls.FromString(data)
++        if change=='shape':m.description.input[1].type.multiArrayType.shape[0]=4096
++        if change=='type':m.description.output[0].type.multiArrayType.dataType=65568
++        if change=='name':m.description.input[0].name='y'
++        if change=='class':m.customModel.className='Other'
++        if change=='version':m.specificationVersion=0
++        try:check(cls,m.SerializeToString())
++        except AssertionError:continue
++        raise RuntimeError('wrong model accepted')
++    print('PASS protobuf wire fixture, shapes, int32, binding name, 5 bad models rejected; macOS runtime pending')
+diff --git a/tests/npu/test.c b/tests/npu/test.c
+new file mode 100644
+index 0000000..ea0d837
+--- /dev/null
++++ b/tests/npu/test.c
+@@ -0,0 +1,142 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Source: BOE 0029 host tests. Plain RAM, no power control or register access.
++ */
++#include "CdspFirmware.h"
++#include "TransportTest.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static BoeLoop loop;
++static unsigned random32(void) {
++    static unsigned x=0x18429; x^=x<<13; x^=x>>17; x^=x<<5;return x;
++}
++static void compute(void) {
++    BoeInput a={.abi=BOE_ABI,.ticket=1};BoeOutput b,c;
++    assert(boe_loop_open(&loop)==0);
++    for (int i=0;i<4096;i++) {
++        a.ticket=(unsigned)i+1;
++        for (int j=0;j<32;j++) {
++            a.x[j]=i<2?-128:(int8_t)random32();
++            a.b[j]=i<2?(i?1048576:-1048576):(int32_t)(random32()%20001u)-10000;
++            for (int k=0;k<32;k++) a.w[j][k]=i<2?-128:(int8_t)random32();
++        }
++        assert(!boe_reference(&a,&b));
++        assert(!boe_loop_call(&loop,&a,&c,LOOP_OK));
++        assert(boe_reply(&b,a.ticket,BOE_REFERENCE) && boe_reply(&c,a.ticket,BOE_LOOPBACK));
++        assert(!memcmp(b.y,c.y,sizeof b.y));
++        if (i<2) assert(c.y[7]==(i?1572864:0));
++    }
++    assert(loop.requests==4096 && loop.rpc.stale==0);
++    puts("PASS 4096 int8 dense/ReLU calls, 131072 lanes, independent scalar vs vector, GLINK FIFO wrap");
++    static const int outcomes[]={0,BOE_TIMEOUT,BOE_REMOTE,BOE_WRONG,BOE_WRONG,BOE_TIMEOUT,BOE_TIMEOUT,BOE_IO,BOE_IO};
++    for (unsigned mode=1;mode<=LOOP_RECEIVE;mode++) {
++        assert(!boe_loop_open(&loop));
++        assert(boe_loop_call(&loop,&a,&c,mode)==outcomes[mode]);
++        assert(!c.abi);
++        if (mode==LOOP_REMOTE) assert(!boe_loop_call(&loop,&a,&c,LOOP_OK));
++        else assert(loop.rpc.retired);
++        if (mode==LOOP_STALE || mode==LOOP_SHORT) assert(loop.rpc.stale==1);
++    }
++    assert(!boe_loop_open(&loop));
++    BoeRpc bad={0};
++    BoePort p=loop.rpc.port;p.remotePid=2;
++    assert(boe_rpc_init(&bad,&p)==BOE_INVALID);
++    p=loop.rpc.port;p.iova=0xfffff001;
++    assert(boe_rpc_init(&bad,&p)==BOE_INVALID);
++    a.b[0]=1048577;assert(boe_rpc_submit(&loop.rpc,&a,0,10)==BOE_INVALID);
++    a.b[0]=0;
++    assert(boe_rpc_submit(&loop.rpc,&a,UINT64_MAX,10)==BOE_INVALID);
++    assert(!boe_rpc_submit(&loop.rpc,&a,0,10));
++    assert(boe_rpc_submit(&loop.rpc,&a,0,10)==BOE_BUSY);
++    assert(boe_rpc_collect(&loop.rpc,&c,10)==BOE_TIMEOUT);
++    assert(qcom_glink_poll(&loop.peer)>=0 && qcom_glink_poll(&loop.local)>=0);
++    assert(loop.rpc.stale==1 && boe_rpc_submit(&loop.rpc,&a,12,10)==BOE_DOWN);
++    assert(!boe_loop_open(&loop));
++    loop.rpc.sequence=UINT32_MAX;assert(boe_rpc_submit(&loop.rpc,&a,0,10)==BOE_DOWN);
++    puts("PASS stale, timeout, late reply, invalid role/IOVA, short response, forged backend, remote error, cache failure, overflow and concurrency");
++}
++typedef struct {
++    uint8_t dt[0x80000],dsp[0x1400000];
++    int step,fail,auth,placed,starts,off,release,stopFail;
++} Shadow;
++static Shadow shadow;
++static BoeBoot b;
++static int fault(Shadow *s){return ++s->step==s->fail;}
++static int reserve(void *p){return fault(p);}
++static int auth(void *p,unsigned id,const uint8_t *data,size_t n,uint64_t span) {
++    Shadow *s=p;assert((unsigned)s->auth++==id);
++    assert(!memcmp(data,"\177ELF",4) && n==(id?5084:4044) && span==(id?0x1400000:0x8000));
++    return fault(s);
++}
++static int stage(void *p,unsigned id,size_t at,const uint8_t *from,size_t length,size_t zeros) {
++    Shadow *s=p;assert((unsigned)s->auth==id+1 && (unsigned)s->starts==id);
++    uint8_t *dest=id?s->dsp:s->dt;
++    assert(at+length+zeros<=(id?sizeof s->dsp:sizeof s->dt));
++    if (fault(s)) return 1;
++    memcpy(dest+at,from,length);
++    memset(dest+at+length,0,zeros);
++    s->placed++;return 0;
++}
++static int boot(void *p,unsigned id) {
++    Shadow *s=p;assert(s->placed==(id?15:1) && (unsigned)s->starts++==id);
++    return fault(s);
++}
++static int ready(void *p,unsigned limit) {
++    Shadow *s=p;assert(s->starts==2 && limit==5000);return fault(s);
++}
++static int stop(void *p,unsigned id) {
++    Shadow *s=p;assert(s->auth-s->off==(int)id+1 && !s->release);
++    if (s->stopFail) return 1;
++    s->off++;return 0;
++}
++static void release(void *p) {
++    Shadow *s=p;assert(!s->release++ && s->off==s->auth);
++}
++static BoeBlob load(const char *path) {
++    FILE *f=fopen(path,"rb");assert(f);
++    assert(!fseek(f,0,SEEK_END));long n=ftell(f);assert(n>0 && n<7000000);
++    rewind(f);
++    uint8_t *a=malloc((size_t)n);assert(a && fread(a,1,n,f)==(size_t)n);
++    fclose(f);return (BoeBlob){a,(size_t)n};
++}
++static void stageTests(BoeBlob fw[2]) {
++    BoeBootOps ops={&shadow,reserve,auth,stage,boot,ready,stop,release};
++    for (unsigned i=0;i<2;i++) {
++        BoeBlob z=fw[i];
++        for (size_t len=0;len<z.length;len+=251)
++            assert(boe_cdsp_plan(&b.plan[i],i,(BoeBlob){z.bytes,len}));
++        assert(boe_cdsp_plan(&b.plan[i],1-i,z));
++        uint8_t *v=(uint8_t *)z.bytes;
++        const unsigned positions[]={0,18,24,28,44,52+32+12+3,52+32+16+3};
++        for (unsigned j=0;j<sizeof positions/sizeof positions[0];j++) {
++            v[positions[j]]^=128;
++            assert(boe_cdsp_start(&b,&ops,fw) && !shadow.step);
++            v[positions[j]]^=128;
++        }
++    }
++    memset(&shadow,0,sizeof shadow);
++    memset(shadow.dsp,0xa5,sizeof shadow.dsp);
++    assert(!boe_cdsp_start(&b,&ops,fw) && b.ready && shadow.step==21);
++    assert(boe_cdsp_start(&b,&ops,fw) && b.ready);
++    assert(!memcmp(shadow.dt,fw[0].bytes+148,31200));
++    assert(!memcmp(shadow.dsp,fw[1].bytes+8192,26508));
++    for (unsigned i=0x119b000;i<sizeof shadow.dsp;i++) assert(!shadow.dsp[i]);
++    shadow.stopFail=1;assert(boe_cdsp_stop(&b)==-8 && b.acquired && !shadow.release);
++    shadow.stopFail=0;assert(!boe_cdsp_stop(&b) && shadow.release==1 && !boe_cdsp_stop(&b));
++    for (int fail=1;fail<=21;fail++) {
++        memset(&shadow,0,sizeof shadow);
++        shadow.fail=fail;
++        assert(boe_cdsp_start(&b,&ops,fw)<0 && !b.ready && !b.acquired);
++        assert(shadow.step==fail && shadow.release==(fail!=1));
++    }
++    puts("PASS .184 MDT: 15 segments, zero-fill, region limits, swapped, truncated and broken images, 21 rollback points and failed shutdown quarantine (RAM model only)");
++}
++int main(int argc,char **argv) {
++    assert(argc==3);
++    BoeBlob fw[]={load(argv[1]),load(argv[2])};
++    stageTests(fw);
++    free((void*)fw[0].bytes);free((void*)fw[1].bytes);
++    compute();
++    return 0;
++}

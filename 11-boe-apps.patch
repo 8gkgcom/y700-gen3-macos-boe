@@ -1,0 +1,2042 @@
+SPDX-License-Identifier: GPL-2.0-or-later
+Source: BOE TB321FU adaptation. Per-file licenses and upstream attribution apply. See NOTICE.md.
+
+diff --git a/apps/boe-location/Fix.h b/apps/boe-location/Fix.h
+new file mode 100644
+index 0000000..d0e6548
+--- /dev/null
++++ b/apps/boe-location/Fix.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: Core Location CLLocation horizontalAccuracy and timestamp contract.
++#pragma once
++#include <math.h>
++
++enum class Fix { Invalid, Stale, Current };
++inline Fix checkFix(double accuracy, double age, double elapsed) {
++    if (!isfinite(accuracy) || accuracy < 0 || !isfinite(age) ||
++        !isfinite(elapsed) || elapsed < 0 || age < -1) return Fix::Invalid;
++    // A cached result from an earlier attempt cannot qualify this run.
++    if (age > 12 || age > elapsed + 1) return Fix::Stale;
++    return Fix::Current;
++}
+diff --git a/apps/boe-location/Info.plist b/apps/boe-location/Info.plist
+new file mode 100644
+index 0000000..bf587d0
+--- /dev/null
++++ b/apps/boe-location/Info.plist
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
++<!-- Source: Apple Core Location and macOS bundle keys. -->
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleIdentifier</key><string>org.unixnu.tb321fu.Location</string>
++<key>CFBundleShortVersionString</key><string>1.0</string>
++<key>CFBundleVersion</key><string>1</string>
++<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
++<key>CFBundleName</key><string>平板定位</string>
++<key>CFBundleDisplayName</key><string>平板定位</string>
++<key>CFBundleExecutable</key><string>BOELocate</string>
++<key>LSMinimumSystemVersion</key><string>11.0</string>
++<key>NSHighResolutionCapable</key><true/>
++<key>CFBundlePackageType</key><string>APPL</string>
++<key>NSLocationUsageDescription</key><string>按你的要求获取一次当前位置，仅显示定位精度和时间，不会保存坐标。</string>
++<key>NSLocationWhenInUseUsageDescription</key><string>按你的要求获取一次当前位置，仅显示定位精度和时间，不会保存坐标。</string>
++</dict></plist>
+diff --git a/apps/boe-location/README.md b/apps/boe-location/README.md
+new file mode 100644
+index 0000000..dad08cc
+--- /dev/null
++++ b/apps/boe-location/README.md
+@@ -0,0 +1,18 @@
++<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
++<!-- Source: Apple Core Location documentation and BOE native Wi-Fi scan results. -->
++# 平板定位
++
++本地 ARM64 工具，适用 macOS 11 及以上。单独运行，不随系统启动，不改变其他应用的定位权限。可用 `sh build.sh` 在安装了 Xcode 命令行工具的 Mac 上编译和验签。生成的应用使用本地临时签名。
++
++打开后点「定位一次」。应用通过 [Core Location](https://developer.apple.com/documentation/corelocation/cllocationmanager/requestlocation%28%29) 请求单次定位。等待授权最多 60 秒，获得授权后等待结果最多 30 秒。可随时点「取消」。关闭窗口即结束程序。仅显示估算的水平误差半径与时间，不保存坐标，不读取附近热点列表。
++
++| 结果 | 含义 |
++| --- | --- |
++| 定位成功 | 系统返回了有效的新样本。误差半径由系统提供 |
++| 仅有旧位置 | 时间早于本次请求超过 1 秒或样本已超过 12 秒 |
++| 授权被拒绝或服务关闭 | 可用「定位服务设置」打开隐私面板，按需调整 |
++| 无法确定位置或网络错误 | 可能缺少附近热点数据、网络连接或系统服务，单凭此提示无法确定硬件原因 |
++
++[Apple 对 Mac 定位服务的说明](https://support.apple.com/zh-cn/guide/mac-help/mh35873/mac)列出了附近 Wi-Fi 网络的用途。三代的 [Wi-Fi 扫描接口](../../package/wifi/Tb710fuWifiApple80211.cpp)已有热点标识、信号和时间信息。是否能在这套移植系统上被定位服务利用，仍需运行验证。该工具不提供卫星定位驱动，也不会向其他应用注入位置。
++
++2026-12-31 已交叉编译 ARM64 程序，并在电脑端检查 12 个有效性和时效边界。未在平板运行。
+diff --git a/apps/boe-location/build.sh b/apps/boe-location/build.sh
+new file mode 100755
+index 0000000..cf352e2
+--- /dev/null
++++ b/apps/boe-location/build.sh
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: macOS AppKit bundle layout and Xcode command line tools.
++set -eu
++cd "$(dirname "$0")"
++out=$(mktemp -d "${TMPDIR:-/tmp}/boe-locate.XXXXXXXX")
++app="$out/平板定位.app"
++mkdir -p "$app/Contents/MacOS"
++cp Info.plist "$app/Contents/Info.plist"
++xcrun clang++ -std=c++17 -O2 -Wall -Werror test.cpp -o "$out/check"
++"$out/check"
++xcrun clang++ -arch arm64 -mmacosx-version-min=11.0 -std=c++17 -fobjc-arc -O2 \
++    -framework AppKit -framework Foundation -framework CoreLocation \
++    main.mm -o "$app/Contents/MacOS/BOELocate"
++codesign --force --sign - --timestamp=none "$app"
++codesign --verify --strict "$app"
++printf '%s\n' "$app"
+diff --git a/apps/boe-location/main.mm b/apps/boe-location/main.mm
+new file mode 100644
+index 0000000..67ab859
+--- /dev/null
++++ b/apps/boe-location/main.mm
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: Core Location requestLocation and CLLocationManagerDelegate, macOS 11+.
++// A single explicitly requested fix. No coordinates leave Core Location.
++#import <AppKit/AppKit.h>
++#import <CoreLocation/CoreLocation.h>
++#import "Fix.h"
++
++@interface Locate : NSObject<NSApplicationDelegate,CLLocationManagerDelegate>
++@end
++@implementation Locate {
++    NSWindow *panel;
++    NSTextField *status;
++    NSButton *start;
++    CLLocationManager *service;
++    NSTimer *deadline;
++    NSDate *began;
++    BOOL asked;
++}
++- (NSButton *)button:(NSString *)label action:(SEL)action at:(CGFloat)x {
++    NSButton *b=[NSButton buttonWithTitle:label target:self action:action];
++    b.frame=NSMakeRect(x,22,185,40);
++    [panel.contentView addSubview:b];
++    return b;
++}
++- (void)applicationDidFinishLaunching:(NSNotification *)note {
++    panel=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,430,212)
++        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
++        backing:NSBackingStoreBuffered defer:NO];
++    panel.releasedWhenClosed=NO;
++    panel.title=@"平板定位";
++    NSTextField *title=[NSTextField labelWithString:@"获取一次当前位置"];
++    title.font=[NSFont boldSystemFontOfSize:20];
++    title.frame=NSMakeRect(26,150,375,32);
++    [panel.contentView addSubview:title];
++    status=[NSTextField wrappingLabelWithString:@"请保持 Wi-Fi 开启。仅显示精度和时间，不保存坐标。首次使用需允许系统定位。"];
++    status.frame=NSMakeRect(26,68,380,75);
++    status.font=[NSFont systemFontOfSize:15];
++    [panel.contentView addSubview:status];
++    [self button:@"定位服务设置" action:@selector(settings:) at:22];
++    start=[self button:@"定位一次" action:@selector(locate:) at:221];
++    [panel center];
++    [panel makeKeyAndOrderFront:nil];
++    [NSApp activateIgnoringOtherApps:YES];
++}
++- (void)settings:(id)sender {
++    NSURL *url=[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"];
++    if (![[NSWorkspace sharedWorkspace] openURL:url])
++        status.stringValue=@"请在「系统设置 → 隐私与安全性 → 定位服务」中检查授权。";
++}
++- (void)finish:(NSString *)message {
++    [deadline invalidate];
++    deadline=nil;
++    service.delegate=nil;
++    [service stopUpdatingLocation];
++    service=nil;
++    began=nil;
++    asked=NO;
++    start.title=@"定位一次";
++    status.stringValue=message;
++}
++- (void)timeout:(NSTimer *)timer {
++    if (timer==deadline) [self finish:began ? @"未及时收到位置。请检查 Wi-Fi 和互联网连接后再试。" : @"还没获得系统授权。请检查定位服务设置。"];
++}
++- (void)advance {
++    if (!service || began) return;
++    switch (service.authorizationStatus) {
++        case kCLAuthorizationStatusDenied:
++            [self finish:@"定位被拒绝或定位服务已关闭。请检查系统开关和此应用的权限。"]; return;
++        case kCLAuthorizationStatusRestricted:
++            [self finish:@"系统策略限制了定位。"]; return;
++        case kCLAuthorizationStatusNotDetermined:
++            if (!asked) {
++                asked=YES;
++                status.stringValue=@"请在系统提示中选择是否允许定位。";
++                [service requestWhenInUseAuthorization];
++            }
++            return;
++        case kCLAuthorizationStatusAuthorizedAlways: break;
++        default: [self finish:@"未知授权状态，已停止。"]; return;
++    }
++    [deadline invalidate];
++    deadline=[NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(timeout:) userInfo:nil repeats:NO];
++    status.stringValue=@"正在等待系统返回位置…";
++    began=[NSDate date];
++    [service requestLocation];
++}
++- (void)locate:(id)sender {
++    if (service) { [self finish:@"已取消。"]; return; }
++    start.title=@"取消";
++    status.stringValue=@"正在检查系统授权…";
++    deadline=[NSTimer scheduledTimerWithTimeInterval:60 target:self selector:@selector(timeout:) userInfo:nil repeats:NO];
++    service=[CLLocationManager new];
++    service.desiredAccuracy=kCLLocationAccuracyHundredMeters;
++    service.delegate=self;
++    [self advance];
++}
++- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
++    if (manager!=service) return;
++    if (began && manager.authorizationStatus!=kCLAuthorizationStatusAuthorizedAlways) {
++        [self finish:@"定位授权已改变，已停止。"]; return;
++    }
++    [self advance];
++}
++- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
++    if (manager!=service || !began) return;
++    NSDate *now=[NSDate date];
++    BOOL stale=NO;
++    for (CLLocation *fix in locations.reverseObjectEnumerator) {
++        if (!fix.timestamp) continue;
++        double age=[now timeIntervalSinceDate:fix.timestamp];
++        auto result=checkFix(fix.horizontalAccuracy,age,[now timeIntervalSinceDate:began]);
++        if (result==Fix::Stale) stale=YES;
++        if (result!=Fix::Current) continue;
++        [self finish:[NSString stringWithFormat:@"定位成功，水平误差半径约 %.0f 米。\n位置时间为 %@。",ceil(fix.horizontalAccuracy),
++            [NSDateFormatter localizedStringFromDate:fix.timestamp dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle]]];
++        return;
++    }
++    [self finish:stale ? @"系统只提供了旧位置。请确认 Wi-Fi 正常后重试。" : @"未取得有效位置。"];
++}
++- (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error {
++    if (manager!=service) return;
++    if ([error.domain isEqualToString:kCLErrorDomain]) {
++        switch (error.code) {
++            case kCLErrorDenied: [self finish:@"系统没有允许定位，请检查定位服务和授权。"]; return;
++            case kCLErrorNetwork: [self finish:@"定位服务无法连接网络。"]; return;
++            case kCLErrorLocationUnknown: [self finish:@"系统暂时无法确定位置。请检查附近 Wi-Fi 是否可用。"]; return;
++        }
++    }
++    [self finish:@"系统无法返回位置，请稍后重试。"];
++}
++- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
++- (void)applicationWillTerminate:(NSNotification *)note { [self finish:@""]; }
++@end
++int main() {
++    @autoreleasepool {
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++        __attribute__((objc_precise_lifetime)) Locate *app=[Locate new];
++        NSApp.delegate=app;
++        [NSApp run];
++    }
++    return 0;
++}
+diff --git a/apps/boe-location/test.cpp b/apps/boe-location/test.cpp
+new file mode 100644
+index 0000000..9f67833
+--- /dev/null
++++ b/apps/boe-location/test.cpp
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: synthetic validity and cache boundaries for Fix.h.
++#include "Fix.h"
++#include <cassert>
++int main() {
++    assert(checkFix(12, 0, 0)==Fix::Current);
++    assert(checkFix(0, -1, 0)==Fix::Current);
++    assert(checkFix(2000, 12, 20)==Fix::Current);
++    assert(checkFix(5, 5, 2)==Fix::Stale);
++    assert(checkFix(5, 12.01, 20)==Fix::Stale);
++    assert(checkFix(-1, 0, 0)==Fix::Invalid);
++    assert(checkFix(10, -2, 0)==Fix::Invalid);
++    assert(checkFix(10, 1, -2)==Fix::Invalid);
++    assert(checkFix(NAN, 0, 0)==Fix::Invalid);
++    assert(checkFix(2, NAN, 0)==Fix::Invalid);
++    assert(checkFix(INFINITY, 0, 0)==Fix::Invalid);
++    assert(checkFix(2, 0, INFINITY)==Fix::Invalid);
++}
+diff --git a/apps/boe-panel/Hardware.h b/apps/boe-panel/Hardware.h
+new file mode 100644
+index 0000000..c73c8b6
+--- /dev/null
++++ b/apps/boe-panel/Hardware.h
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: TB321FU 0026 battery map, 0032K USB/DP enums, IOHIDKeys,
++// and the BOE keyboard helper's UniversalAccessCore status functions.
++#pragma once
++#import <AppKit/AppKit.h>
++#import <CoreGraphics/CoreGraphics.h>
++#include <IOKit/IOKitLib.h>
++#include <sys/sysctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <dlfcn.h>
++#include "Policy.h"
++
++namespace panel {
++inline bool console() {
++    struct stat s;
++    return getuid()==501 && geteuid()==501 && !stat("/dev/console",&s) && s.st_uid==501;
++}
++inline bool awake() {
++    const auto screen=CGMainDisplayID();
++    return screen && !CGDisplayIsAsleep(screen);
++}
++inline int64_t integer(id value) {
++    return [value isKindOfClass:NSNumber.class]?[value longLongValue]:absent;
++}
++inline int64_t counter(const char *key) {
++    int32_t value=0;size_t n=sizeof(value);
++    return !sysctlbyname(key,&value,&n,nullptr,0) && n==sizeof(value)?value:absent;
++}
++inline Battery battery() {
++    Battery b;
++    auto service=IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceMatching("Tb321fuBattery"));
++    if(!service) service=IOServiceGetMatchingService(kIOMasterPortDefault,IOServiceNameMatching("TB321FU Battery"));
++    if(!service) return b;
++    CFMutableDictionaryRef properties=nullptr;
++    kern_return_t status=IORegistryEntryCreateCFProperties(service,&properties,kCFAllocatorDefault,0);
++    IOObjectRelease(service);
++    NSDictionary *props=CFBridgingRelease(properties);
++    if(status!=KERN_SUCCESS || !props) return b;
++    b.percent=integer(props[@"CurrentCapacity"]);
++    b.maximum=integer(props[@"MaxCapacity"]);
++    b.external=integer(props[@"ExternalConnected"]);
++    b.charging=integer(props[@"IsCharging"]);
++    b.mv=integer(props[@"Voltage"]);
++    b.ma=integer(props[@"InstantAmperage"]);
++    b.dk=integer(props[@"Temperature"]);
++    b.minutes=integer(props[@"TimeRemaining"]);
++    return b;
++}
++inline id field(io_service_t obj,CFStringRef name) {
++    return CFBridgingRelease(IORegistryEntryCreateCFProperty(obj,name,kCFAllocatorDefault,0));
++}
++// Enumerate public role metadata only. No IOHIDDeviceOpen, event tap, device
++// names, pairing addresses, registry IDs, keyboard events or input privileges.
++inline Cable externalKeyboard() {
++    io_iterator_t it=0;
++    if(IOServiceGetMatchingServices(kIOMasterPortDefault,IOServiceMatching("IOHIDDevice"),&it)!=KERN_SUCCESS || !it)
++        return Cable::Unknown;
++    bool found=false;
++    while(auto device=IOIteratorNext(it)) {
++        @autoreleasepool {
++            id t=field(device,CFSTR("Transport"));
++            const bool bus=[t isEqual:@"USB"] || [t isEqual:@"Bluetooth"] || [t isEqual:@"BluetoothLowEnergy"];
++            if(bus) {
++                const bool built=[field(device,CFSTR("Built-In")) boolValue];
++                const bool virt=[field(device,CFSTR("VirtualHIDevice")) boolValue] ||
++                                [field(device,CFSTR("VirtualDevice")) boolValue];
++                const auto page=integer(field(device,CFSTR("PrimaryUsagePage")));
++                const auto usage=integer(field(device,CFSTR("PrimaryUsage")));
++                found|=keyboard(bus,built,virt,page,usage);
++            }
++        }
++        IOObjectRelease(device);
++    }
++    const bool consistent=IOIteratorIsValid(it);
++    IOObjectRelease(it);
++    return !consistent ? Cable::Unknown : found ? Cable::Present : Cable::Absent;
++}
++inline bool keyboardOnly() {
++    using Read=bool (*)();
++    static void *lib=dlopen("/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/Versions/A/UniversalAccessCore",RTLD_NOW|RTLD_LOCAL);
++    static const auto dwell=lib?(Read)dlsym(lib,"UADwellIsEnabled"):nullptr;
++    static const auto enabled=lib?(Read)dlsym(lib,"UAVirtualKeyboardIsEnabled"):nullptr;
++    return dwell && enabled && !dwell() && enabled();
++}
++inline NSRunningApplication *keyboardApp() {
++    NSArray<NSRunningApplication *> *apps=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.inputmethod.AssistiveControl"];
++    if(apps.count!=1 || apps.firstObject.terminated) return nil;
++    NSRunningApplication *app=apps.firstObject;
++    if(![app.executableURL.path isEqualToString:@"/System/Library/Input Methods/Assistive Control.app/Contents/MacOS/Assistive Control"])
++        return nil;
++    return app;
++}
++inline bool helper(NSString *path) {
++    struct stat s;
++    return !lstat(path.fileSystemRepresentation,&s) && S_ISREG(s.st_mode) &&
++        !access(path.fileSystemRepresentation,R_OK);
++}
++inline bool locked() {
++    NSString *path=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/.boe-rotation-lock"];
++    return [[NSFileManager defaultManager] fileExistsAtPath:path];
++}
++inline NSString *usbLabel(int64_t v) {
++    static NSString *const tags[]={@"设备连接",@"检测中",@"主机请求",@"唤醒中",@"供电检查",@"裸控制器",@"反向请求",@"USB 2 主机请求"};
++    return v>=0 && v<8 ? tags[v] : @"状态未知";
++}
++inline NSString *gateLabel(int64_t v) {
++    if(v==absent) return @"";
++    static NSString *const labels[]={@"等待协商",@"通道占用",@"寄存器映射",@"接头方向",@"无效读数",@"PIPE 忙",
++        @"显示时钟占用",@"供电请求",@"连接已撤销",@"电源域",@"AUX 使用中",@"AUX 时钟",@"AUX 开启",
++        @"公共时钟",@"PHY 模式",@"准备完成",@"AUX 读回",@"AUX 变化中",@"复位读回",
++        @"USB 路由",@"USB 3 停用",@"模式变化",@"模式写入"};
++    const auto n=uint32_t(v)&31;
++    return n<sizeof(labels)/sizeof(*labels)?labels[n]:@"未分类";
++}
++inline NSString *dpLabel(int64_t v,int64_t gate,int increment) {
++    static NSString *const labels[]={@"已关闭",@"等待显示器",@"连接线",@"通道忙",@"供电检查",@"切换通道",@"时钟",
++        @"PHY",@"AUX 通信",@"能力查询",@"EDID 读取",@"无匹配模式",@"时钟恢复",@"链路均衡",@"视频流",@"画面管线",
++        @"正在提交",@"信号丢失",@"提交停滞",@"正在关闭",@"端口通信",@"控制器拒绝",@"恢复失败"};
++    if(v<0 || v>=int64_t(sizeof(labels)/sizeof(*labels))) return @"不可用";
++    if((v==4 || v==21) && gate!=absent) return [NSString stringWithFormat:@"%@ · %@",labels[v],gateLabel(gate)];
++    if(v==16 && increment>=0) return increment ? [NSString stringWithFormat:@"本次新增 %d 帧",increment] : @"等待新帧";
++    return labels[v];
++}
++} // namespace panel
+diff --git a/apps/boe-panel/Info.plist b/apps/boe-panel/Info.plist
+new file mode 100644
+index 0000000..644ce51
+--- /dev/null
++++ b/apps/boe-panel/Info.plist
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
++<!-- Source: AppKit accessory application bundle, BOE TB321FU. -->
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleIdentifier</key><string>org.unixnu.tb321fu.BoePanel</string>
++<key>CFBundleExecutable</key><string>BoePanel</string>
++<key>CFBundleShortVersionString</key><string>1.2</string>
++<key>CFBundleVersion</key><string>33.1</string>
++<key>CFBundleName</key><string>Y700 控制中心</string>
++<key>CFBundleDisplayName</key><string>Y700 控制中心</string>
++<key>CFBundlePackageType</key><string>APPL</string>
++<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
++<key>LSMinimumSystemVersion</key><string>11.0</string>
++<key>NSHighResolutionCapable</key><true/>
++<key>LSUIElement</key><true/>
++</dict></plist>
+diff --git a/apps/boe-panel/Policy.h b/apps/boe-panel/Policy.h
+new file mode 100644
+index 0000000..55c8ed7
+--- /dev/null
++++ b/apps/boe-panel/Policy.h
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: Tb321fuBattery.cpp, 0026-boe-power.patch, 0032K USB/DP status,
++// and the Gen 4 concept of independent Metal warmup stages.
++#pragma once
++#include <stdint.h>
++#include <math.h>
++
++namespace panel {
++constexpr int64_t absent=INT64_MIN;
++struct Live33 {
++    int scan,cap,care,bridge;
++    bool valid;
++    static Live33 decode(int64_t n) {
++        if(n<0 || n>0x3ffffff)return {};
++        int hz=n&255,goal=(n>>8)&255,state=(n>>16)&255;
++        if((hz && (hz<56 || hz>127)) || (goal && goal!=60 && goal!=120) || state>10)return {};
++        return {hz,goal,state,int(n>>24),true};
++    }
++};
++struct Delivery {
++    uint32_t last=0;
++    double time=0;
++    void clear(){last=0;time=0;}
++    int observe(int64_t value,double now) {
++        if(value==absent || !isfinite(now) || now<=0){clear();return -1;}
++        const double dt=now-time;
++        const uint32_t count=uint32_t(value)-last;
++        if(time && dt>=0 && dt<0.45)return -1;
++        const bool ok=time && dt>0 && dt<=6 && count<=dt*160;
++        last=uint32_t(value);time=now;
++        return ok?int(count/dt+0.5):-1;
++    }
++};
++inline bool storage(uint64_t freeBytes,uint64_t totalBytes) {
++    return totalBytes>0 && freeBytes<=totalBytes;
++}
++inline double gib(uint64_t bytes) { return double(bytes)/1073741824.0; }
++inline double interval(bool visible,bool follow,bool hold,bool sleeping) {
++    if(sleeping) return 30;
++    if(visible || follow) return 2;
++    return hold ? 10 : 15;
++}
++struct Battery {
++    int64_t percent=absent, maximum=absent, external=absent, charging=absent;
++    int64_t mv=absent, ma=absent, dk=absent, minutes=absent;
++    bool valid() const { return maximum==100 && percent>=0 && percent<=100; }
++    // The driver already converts PMIC current to signed mA (positive in).
++    double watts() const {
++        if(!valid() || mv<2000 || mv>12000 || ma < -20000 || ma>20000) return NAN;
++        return double(mv)*double(ma)/1000000.0;
++    }
++    double temperature() const {
++        return valid() && dk>=2331 && dk<=3631 ? double(dk)/10.0-273.15 : NAN;
++    }
++    bool eta() const {
++        return valid() && minutes>0 && minutes<=1440 && isfinite(watts()) &&
++            ((external==1 && charging==1 && ma>=100) || (external==0 && ma<=-100));
++    }
++};
++struct Reminder {
++    unsigned high=0,clear=0;
++    bool announced=false;
++    bool update(const Battery &b) {
++        if(!b.valid() || (b.external!=0 && b.external!=1)) { high=clear=0; return false; }
++        if(b.external==0 || b.percent<=75) {
++            high=0;
++            if(++clear>=2) { announced=false;clear=2; }
++        } else {
++            clear=0;
++            if(b.percent<80) high=0;
++            else if(!announced && ++high==2) { announced=true;return true; }
++        }
++        return false;
++    }
++};
++enum class Cable { Unknown, Absent, Present };
++inline bool keyboard(bool usbOrBT, bool builtIn, bool synthetic, int64_t page, int64_t usage) {
++    return usbOrBT && !builtIn && !synthetic && page==1 && usage==6;
++}
++enum class Action { None, Hide, Restore };
++struct Follow {
++    Cable last=Cable::Unknown;
++    int repeats=0;
++    bool tried=false;
++    // Each insertion gives at most one try. A user opening the panel wins.
++    // Never leave our panel hidden on an ambiguous or incomplete scan.
++    Action step(Cable sample,bool enabled,bool ours,bool safe) {
++        if(!enabled || !safe || sample==Cable::Unknown) {
++            last=Cable::Unknown; repeats=0;
++            if(!enabled) tried=false;
++            return ours ? Action::Restore : Action::None;
++        }
++        if(last!=sample) {last=sample;repeats=1;return Action::None;}
++        if(repeats<2) ++repeats;
++        if(sample==Cable::Absent) { tried=false;return ours ? Action::Restore : Action::None; }
++        if(!tried && !ours) { tried=true;return Action::Hide; }
++        return Action::None;
++    }
++};
++struct Frames {
++    uint32_t last=0;
++    bool have=false;
++    int observe(int state,int64_t n) {
++        if(state!=16 || n==absent || n<INT32_MIN || n>UINT32_MAX) {have=false;return -1;}
++        const uint32_t current=uint32_t(n),increment=current-last;
++        const bool real=have && increment<=4096;
++        last=current;have=true;
++        return real?int(increment):-1;
++    }
++};
++inline bool turnAllowed(unsigned displays,int request,int stage,bool awake,bool inSession) {
++    // The external mirror is driven outside CoreGraphics and may not appear in NSScreen.
++    return inSession && awake && displays==1 && request==0 && stage==0;
++}
++inline bool warmAllowed(const Battery &b,bool active,bool awake,int thermal,int dp,bool low) {
++    const double c=b.temperature();
++    return active && awake && b.valid() && b.percent>=25 && c>=5 && c<40 &&
++        thermal==0 && dp==0 && !low;
++}
++constexpr unsigned stages=4;
++struct Budget {
++    unsigned done=0;
++    unsigned failures[stages]={};
++    bool can(unsigned i) const {return i<stages && !(done&(1u<<i)) && failures[i]<2;}
++    // Persist a provisional failure before launching the isolated compiler.
++    bool start(unsigned i) {
++        if(!can(i))return false;
++        ++failures[i];return true;
++    }
++    void finish(unsigned i) {
++        if(i<stages && failures[i]) { done|=1u<<i;failures[i]=0; }
++    }
++};
++} // namespace panel
+diff --git a/apps/boe-panel/README.md b/apps/boe-panel/README.md
+new file mode 100644
+index 0000000..f74b143
+--- /dev/null
++++ b/apps/boe-panel/README.md
+@@ -0,0 +1,73 @@
++<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
++<!-- Source: TB321FU BOE driver properties, desktop helpers and pinned Gen 4 references below. -->
++# Y700 控制中心 · 0033S
++
++2026-12-31，联想 Y700 三代 TB321FU、BOE、Adreno 750。0033 将 0032L 的 ARM64 菜单栏应用随启动镜像提供。仅在这套移植系统的主桌面账号（UID 501）运行。已交叉编译和本地临时签名，未做 Apple 公证。0038E 实机已确认控制中心启动，分项功能见发布仓库的实测表。
++
++## 存储详情
++
++在菜单栏点 **Y700 → 存储详情**。上方显示数据卷总量和已用比例，下方分别列出已用、可用、保留空间及挂载状态。点「刷新」重新读取，点「返回首页」恢复常用页。可以直接在访达打开个人文件夹。
++
++容量来自本机 APFS 数据卷。GB 使用十进制，GiB 使用二进制，200 GiB 约为 214.75 GB。已用空间按总块数减去空闲块数计算，保留空间取空闲量与当前用户可用量的差额。macOS 系统设置还可能计入可清除空间，两边的数字可能不同。
++
++本页只读取一个挂载点。找不到正确的卷、容量不一致或读数溢出时，会清除旧数字并提示暂不可用。只读时标明只读。显示的隐藏标记来自文件系统，访达实际呈现仍需在平板验证。详见[存储补丁和验证](../../patches/boe-storage/README.md)。
++
++## 打开和退出
++
++0033 在桌面连续两次就绪后请求打开面板。收起后点菜单栏的 **Y700** 再次展开。若已退出，可用访达的「前往文件夹」打开 `/private/var/ngpu/bin/BoePanel.app`，也可解压独立包后双击 **Y700 控制中心.app**。右上角「退出」结束常亮，尝试恢复由本应用收起的键盘，并停止本轮预热。需要恢复初始方向时，先关闭镜像，再点「90° 横屏」。
++
++## 显示与供电
++
++右上角可在常用页和「显示与供电」之间切换。新页需要 [0033 内核](../../patches/boe-0033/README.md)。仅在主动点选新设置时请求 macOS 管理员授权。**退出应用不撤销内核里的设置**。换电源、关机或退出之前，先点「恢复」，等待驱动回读并检查电池状态。
++
++| 设置 | 读数含义 |
++| --- | --- |
++| 自动、60 Hz、优先 120 Hz | 切换帧提交策略。扫描值来自双路显示计时，调度值是本次帧间隔对应的目标，GPU 帧率按两次采样间完成的呈现次数计算。静止桌面可能为零 |
++| 限充 80% | 达到 80% 请求暂停充电，降到 75% 请求恢复。首页的「充到 80% 提醒」独立工作 |
++| 旁路供电 | 需接电、电量至少 25%、有效温度与电流采样。读回零上限后再检查两次电池净电流。电流接近零不能证明硬件已把电池完全隔离 |
++| 关闭或开启镜像 | 先设为 90° 横屏，使用长边口。转换器模式回读只表示链路进度，实际信号以外屏显示为准 |
++
++内存测试版在运行时间达到 345 秒后只允许恢复充电、关闭镜像。实际充电状态若出现“读回未确认”或“固件限值已变”，请停止切换并检查电池状态。日常版不自动启用限充、旁路或外屏。
++
++应用使用系统内置框架和已安装的 BOE 助手。免刷机，不安装服务，不改启动参数。没有打开设备事件流、索取辅助功能控制权或读取屏幕内容。缺少驱动读数时显示未知。无法加载系统键盘接口时暂停自动联动。
++
++## 控件
++
++| 控件 | 作用与限制 |
++| --- | --- |
++| 电池与温度 | 从三代电池驱动读取。功率来自电池端电压乘以有符号电流，已包含平板自身消耗的影响。不能据此推算适配器输出功率 |
++| 充到 80% 提醒 | 默认关闭。接电连续两次达到阈值后提示音和菜单栏旗标提醒，连续两次拔电或电量回落到 75% 后重新准备。不会暂停充电、切旁路或修改电源管理芯片 |
++| 方向与方向锁 | 调用系统卷已有的 [旋转助手](../boe-session/rotate.js) 和 [方向锁](../boe-session/rotation-lock.sh)。切换后检查面板和系统角度，保留分辨率。当检测到多屏、DP 测试或助手忙时禁止手动旋转。解锁需要系统已有的传感器与旋转服务才能自动跟随 |
++| 临时常亮 | 15 或 30 分钟。只向 macOS 申请临时禁止空闲熄屏，可提前关闭。熄屏、睡眠、切换用户及正常退出时释放。不会延长固件的定时复位 |
++| 屏幕键盘 | 「显示屏幕键盘」调用已有助手。实体键盘联动默认关闭，只在本次运行有效。确认 USB 或蓝牙键盘连续两次存在后，尝试收起系统键盘。停留控制已开启、身份不明或系统拒绝时保持原状。手动打开后本次连接不再自动隐藏。只恢复本应用收起的面板，复合接收器的虚拟键盘接口仍可能影响判定 |
++| USB 与外屏 | 显示系统请求的角色、DP 阶段、失败原因或采样间新增提交数。USB 主机请求不代表键鼠可用，提交计数也不代表显示器出图。驱动早期版本可能没有这些节点 |
++| 主屏与容量 | 主屏逻辑尺寸和角度取自 CoreGraphics。首页显示数据卷可用容量和总量，点「存储详情」查看两种单位及系统可见内存 |
++| 图形预热 | 手动触发。依次编译实际的查表和整数转换 Metal 流水线，在 64×64 合成图案上执行模糊与缩放。独立低优先级进程，每项限时 18 秒。只在 Adreno 750、前台会话、屏幕亮起、DP 未运行、电量至少 25%、电池 5 至低于 40 ℃ 且系统温控正常并关闭低电量模式时启动。成功项在当前系统和预热版本下跳过，失败项可手动重试一次。收益取决于实际缓存复用，尚未测量 |
++
++新程序没有内置账号、网络配置或登录凭据，无法代替缺失的板级固件。系统设置入口由 macOS 解析，若版本差异导致未跳转，可从系统设置手动打开对应页面。
++
++## 编译和验证
++
++在装有 Python 3 与 Xcode 命令行工具的 Mac 上，从本目录运行 `sh build.sh`。脚本从项目中提取 [BOE 显示程序](../../patches/boe-graphics/present/output/motion/boe-present.mm) 的两个 Metal 源串并核对版本，运行策略测试，使用系统 SDK 编译，再用本机 codesign 签名和检查。输出在新的临时目录中。
++
++只测试独立逻辑时可在 Linux、WSL 或 macOS 上运行以下命令。
++
++```sh
++out=$(mktemp -d)
++python3 -IB shaders.py "$out"
++clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all test.cpp -o "$out/test"
++"$out/test"
++```
++
++离线检查涵盖电流方向与缺失数据、提醒回差、16 种轮询策略、65,536 种 HID 类型组合、1,104 种屏幕状态、22,624 组预热条件和 256 种两轮结果。编译和模拟不能检验真实界面、键盘控制器是否接受隐藏、实机温度精度或缓存命中。后续应分别核对电池、旋转和触控、键盘热插拔与手动恢复，再单独测预热。
++
++## 四代参考与三代差异
++
++参考 [EldenStatus](https://github.com/chenyuhao0628/legion-y700-gen4-macos/tree/55cc1773e4248e36fc996d033c6da0f47958c2dd/tools/EldenStatus)、[着色器预热](https://github.com/chenyuhao0628/legion-y700-gen4-macos/blob/55cc1773e4248e36fc996d033c6da0f47958c2dd/tools/EldenStatus/EldenShaderWarmup.swift)、[EldenKeyboard](https://github.com/chenyuhao0628/legion-y700-gen4-macos/tree/55cc1773e4248e36fc996d033c6da0f47958c2dd/tools/EldenKeyboard) 和 [y700_status](https://github.com/miaoyu114514-coder/Y700-macOS/tree/6078a4024af87638e9c7085ebffe5fb64685efd7/y700_status)。此实现使用三代已有属性、系统键盘和显示程序，各设备的校准与低层控制仍独立。
++
++| 仍待补齐 | 三代需要的证据 |
++| --- | --- |
++| 主动笔压感和倾角 | 确认本机 BOE 触控控制器支持的笔协议、报告格式和实际事件 |
++| 限充与旁路供电 | 已有 0033 会话内控制、读回和条件恢复。需实测三代固件是否接受以及电池电流是否符合预期 |
++| 高刷新与外屏扩展 | 已有 60 / 120 Hz 提交策略和 720p 镜像候选。144 / 165 Hz、独立扩展桌面和外屏音频未启用 |
++| 读卡器、马达和闪光灯 | 需核对三代实际板级接线、电源、外设型号和系统驱动绑定。没有照搬四代寄存器或硬件参数 |
+diff --git a/apps/boe-panel/Storage.h b/apps/boe-panel/Storage.h
+new file mode 100644
+index 0000000..599f150
+--- /dev/null
++++ b/apps/boe-panel/Storage.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: Darwin statfs(2), native_owner_macos_data_prepare and BOE Data layout.
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++namespace panel {
++inline constexpr char dataPath[] = "/System/Volumes/Data";
++
++struct Space {
++    uint64_t total{}, used{}, available{}, reserved{};
++    bool valid() const { return total != 0; }
++    double percent() const { return valid() ? 100.0 * double(used) / double(total) : 0; }
++    static Space measure(uint64_t blocks, uint64_t freeBlocks, uint64_t availableBlocks,
++                         uint64_t bytesPerBlock) {
++        if (!blocks || !bytesPerBlock || blocks > UINT64_MAX / bytesPerBlock ||
++            availableBlocks > freeBlocks || freeBlocks > blocks) return {};
++        return {blocks * bytesPerBlock, (blocks - freeBlocks) * bytesPerBlock,
++                availableBlocks * bytesPerBlock, (freeBlocks - availableBlocks) * bytesPerBlock};
++    }
++};
++inline bool isDataVolume(const char *path, const char *type, bool local, bool rootOrUnion) {
++    return local && !rootOrUnion && path && type && !strcmp(path, dataPath) && !strcmp(type, "apfs");
++}
++inline double gb(uint64_t bytes) { return double(bytes) / 1000000000.0; }
++}
+diff --git a/apps/boe-panel/Warm.h b/apps/boe-panel/Warm.h
+new file mode 100644
+index 0000000..7ea0e5c
+--- /dev/null
++++ b/apps/boe-panel/Warm.h
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: macOS Metal and Core Image public APIs, BOE 0032K boe-present.mm.
++// This file is called only in a short-lived, low-priority worker.
++#pragma once
++#import <Metal/Metal.h>
++#import <CoreImage/CoreImage.h>
++#include <sys/resource.h>
++#include "Hardware.h"
++#include "Shaders.inc"
++
++namespace panel {
++inline bool mayWarm() {
++    NSProcessInfo *p=NSProcessInfo.processInfo;
++    const bool low=[p respondsToSelector:NSSelectorFromString(@"isLowPowerModeEnabled")] &&
++                   [[p valueForKey:@"lowPowerModeEnabled"] boolValue];
++    const auto dp=counter("kern.tb321fu_dp");
++    const auto stage=counter("kern.tb321fu_dp_state");
++    const bool off=(dp==0 && stage==0) || (dp==absent && stage==absent);
++    return warmAllowed(battery(),console(),awake(),int(p.thermalState),off?0:1,low);
++}
++inline int warm(unsigned index) {
++    if(index>=stages || !mayWarm())return 30;
++    setpriority(PRIO_PROCESS,0,10);
++    id<MTLDevice> gpu=MTLCreateSystemDefaultDevice();
++    if(!gpu || ![gpu.name containsString:@"Adreno 750"])return 31;
++    if(index<2) {
++        NSError *err=nil;
++        NSString *code=[NSString stringWithUTF8String:index?integerSource:tableSource];
++        id<MTLLibrary> lib=[gpu newLibraryWithSource:code options:nil error:&err];
++        if(!lib || err) return 32;
++        id<MTLFunction> fn=[lib newFunctionWithName:index?@"boe_integer":@"boe_present"];
++        if(!fn)return 33;
++        id<MTLComputePipelineState> pipeline=[gpu newComputePipelineStateWithFunction:fn error:&err];
++        return pipeline && !err && pipeline.maxTotalThreadsPerThreadgroup>=128 ? 0:34;
++    }
++    // Force the lazy filter graph to run, with a small generated pattern only.
++    const unsigned w=64;
++    uint32_t pixels[w*w];
++    for(unsigned y=0;y<w;++y)for(unsigned x=0;x<w;++x)
++        pixels[y*w+x]=0xff000000u|((x*4)<<16)|((y*4)<<8)|((x^y)*4);
++    CIContext *context=[CIContext contextWithMTLDevice:gpu];
++    auto cs=CGColorSpaceCreateDeviceRGB();
++    if(!context || !cs){if(cs)CGColorSpaceRelease(cs);return 35;}
++    CIImage *image=[CIImage imageWithBitmapData:[NSData dataWithBytes:pixels length:sizeof(pixels)]
++        bytesPerRow:w*4 size:CGSizeMake(w,w) format:kCIFormatBGRA8 colorSpace:cs];
++    if(index==2) {
++        image=[[image imageByClampingToExtent] imageByApplyingFilter:@"CIGaussianBlur"
++            withInputParameters:@{kCIInputRadiusKey:@3.0}];
++    } else {
++        image=[image imageByApplyingFilter:@"CILanczosScaleTransform"
++            withInputParameters:@{kCIInputScaleKey:@1.25,kCIInputAspectRatioKey:@1}];
++    }
++    if(!image){CGColorSpaceRelease(cs);return 36;}
++    uint32_t result[w*w]={};
++    [context render:image toBitmap:result rowBytes:w*4 bounds:CGRectMake(0,0,w,w)
++              format:kCIFormatBGRA8 colorSpace:cs];
++    CGColorSpaceRelease(cs);
++    const uint32_t a=result[12*w+12], b=result[46*w+46];
++    return (a>>24)>240 && (b>>24)>240 && a!=b ? 0:37;
++}
++} // namespace panel
+diff --git a/apps/boe-panel/build.sh b/apps/boe-panel/build.sh
+new file mode 100755
+index 0000000..a952f2b
+--- /dev/null
++++ b/apps/boe-panel/build.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: macOS AppKit command line build and ad-hoc signing.
++set -eu
++cd "$(dirname "$0")"
++out=$(mktemp -d "${TMPDIR:-/tmp}/boe-panel.XXXXXXXX")
++app="$out/Y700 控制中心.app"
++mkdir -p "$app/Contents/MacOS"
++cp Info.plist "$app/Contents/Info.plist"
++python3 -IB shaders.py "$out"
++xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror test.cpp -o "$out/test"
++"$out/test"
++xcrun clang++ -arch arm64 -mmacosx-version-min=11.0 -std=c++17 -O2 -fobjc-arc -I"$out" \
++    -framework Metal -framework CoreImage -framework AppKit -framework CoreGraphics \
++    -framework IOKit -framework Foundation main.mm -o "$app/Contents/MacOS/BoePanel"
++codesign --force --sign - --timestamp=none "$app"
++codesign --verify --strict "$app"
++printf '%s\n' "$app"
+diff --git a/apps/boe-panel/main.mm b/apps/boe-panel/main.mm
+new file mode 100644
+index 0000000..0579d9d
+--- /dev/null
++++ b/apps/boe-panel/main.mm
+@@ -0,0 +1,671 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: BOE desktop helpers, AppKit NSStatusItem and NSWorkspace.
++// Local console. 0033 controls require a user action and macOS authorization.
++#import <AppKit/AppKit.h>
++#include "Warm.h"
++#include "Storage.h"
++#include <sys/mount.h>
++#include <signal.h>
++#include <cstring>
++using namespace panel;
++
++@interface Surface : NSView
++@end
++@implementation Surface
++- (BOOL)isFlipped { return YES; }
++@end
++
++static NSString *spacePair(uint64_t n) {
++    if(n && n<10000000) return [NSByteCountFormatter stringFromByteCount:(int64_t)n countStyle:NSByteCountFormatterCountStyleFile];
++    return [NSString stringWithFormat:@"%.2f GB  ·  %.2f GiB",gb(n),gib(n)];
++}
++
++static NSString *const tools=@"/private/var/ngpu/bin/";
++static constexpr CGFloat width=376,height=563;
++static NSString *number(double x,NSString *unit) {
++    return isfinite(x)?[NSString stringWithFormat:@"%.1f %@",x,unit]:@"—";
++}
++
++@interface Panel : NSObject<NSApplicationDelegate,NSPopoverDelegate>
++@end
++@implementation Panel {
++    NSStatusItem *bar;
++    NSPopover *popup;
++    Surface *canvas;
++    NSTextField *power,*detail,*display,*usb,*dp,*flash,*warmState,*keys,*stayState,*capacity;
++    NSButton *rotationLock,*followSwitch,*chargeSwitch,*warmButton;
++    NSMutableArray<NSButton *> *turns,*durations;
++    NSTimer *pulse,*expiry;
++    id<NSObject> hold;
++    NSTimeInterval endAt,lastGauge,messageUntil;
++    NSRunningApplication *hiddenByPanel;
++    Budget budget;
++    Reminder alarm;
++    Frames frames;
++    Follow follow;
++    Battery gauge;
++    Cable cable;
++    BOOL sleeping,paused,quitting,manualRunning,notice,warming;
++    NSTask *child;
++    NSString *domain;
++    int currentStage;
++    NSButton *pageButton;
++    NSArray<NSView *> *generalPage,*controlPage,*storagePage;
++    NSTextField *dataTotal,*dataUsed,*dataFree,*dataReserve,*dataVisibility,*memory;
++    NSProgressIndicator *dataBar;
++    BOOL showingStorage;
++    NSMutableArray<NSButton *> *controls;
++    NSTextField *scanLabel,*chargeLabel,*linkLabel,*bridgeLabel;
++    Delivery delivery;
++    BOOL detailPage;
++}
++
++- (NSTextField *)label:(NSString *)s x:(int)x y:(int)y w:(int)w size:(int)size bold:(BOOL)bold {
++    NSTextField *v=[NSTextField labelWithString:s];
++    v.frame=NSMakeRect(x,y,w,size+10);
++    v.font=bold?[NSFont boldSystemFontOfSize:size]:[NSFont systemFontOfSize:size];
++    v.lineBreakMode=NSLineBreakByTruncatingTail;
++    v.textColor=bold?NSColor.labelColor:NSColor.secondaryLabelColor;
++    [canvas addSubview:v];
++    return v;
++}
++- (NSButton *)button:(NSString *)s action:(SEL)action x:(int)x y:(int)y w:(int)w {
++    NSButton *b=[NSButton buttonWithTitle:s target:self action:action];
++    b.frame=NSMakeRect(x,y,w,33);
++    b.bezelStyle=NSBezelStyleRounded;
++    b.controlSize=NSControlSizeRegular;
++    b.font=[NSFont systemFontOfSize:13];
++    [canvas addSubview:b];
++    return b;
++}
++- (NSButton *)check:(NSString *)s action:(SEL)action x:(int)x y:(int)y w:(int)w {
++    NSButton *b=[NSButton checkboxWithTitle:s target:self action:action];
++    b.frame=NSMakeRect(x,y,w,26);
++    b.font=[NSFont systemFontOfSize:13];
++    [canvas addSubview:b];
++    return b;
++}
++- (void)rule:(int)y {
++    NSBox *sep=[[NSBox alloc] initWithFrame:NSMakeRect(18,y,width-36,1)];
++    sep.boxType=NSBoxSeparator;
++    [canvas addSubview:sep];
++}
++- (void)makeControls {
++    controls=[NSMutableArray array];
++    [self label:@"内屏刷新" x:18 y:54 w:340 size:16 bold:YES];
++    scanLabel=[self label:@"" x:18 y:81 w:344 size:13 bold:NO];
++    [self label:@"优先 120 Hz 只在双路计时稳定、GPU 跟得上时生效。" x:18 y:140 w:348 size:12 bold:NO];
++    [self rule:169];
++    [self label:@"充电与旁路" x:18 y:181 w:340 size:16 bold:YES];
++    chargeLabel=[self label:@"" x:18 y:208 w:344 size:13 bold:NO];
++    [self label:@"80% 暂停，75% 恢复。旁路要求接电且电量 ≥ 25%。" x:18 y:270 w:348 size:12 bold:NO];
++    [self label:@"更换电源或关机前请选「恢复」，等待确认。" x:18 y:290 w:344 size:12 bold:NO];
++    [self rule:318];
++    [self label:@"长边 USB-C · 720p 镜像" x:18 y:329 w:344 size:16 bold:YES];
++    linkLabel=[self label:@"" x:18 y:355 w:344 size:13 bold:NO];
++    bridgeLabel=[self label:@"" x:18 y:377 w:344 size:13 bold:NO];
++    [self label:@"先切到 90° 横屏再开启。关闭镜像后可以切换方向。" x:18 y:444 w:345 size:12 bold:NO];
++    [self label:@"设置仅供本次开机使用。修改时由系统请求管理员授权。" x:18 y:467 w:350 size:12 bold:NO];
++    NSArray *labels=@[@"自动",@"60 Hz",@"优先 120 Hz",@"恢复",@"限充 80%",@"旁路供电",@"关闭镜像",@"开启镜像"];
++    for(int i=0;i<8;i++) {
++        const int x=i<6?13+(i%3)*117:13+(i-6)*175;
++        NSButton *b=[self button:labels[i] action:@selector(applyControl:) x:x y:i<3?102:i<6?231:400 w:i<6?115:173];
++        b.tag=i;[controls addObject:b];
++    }
++}
++- (void)page:(NSButton *)button {
++    detailPage=!showingStorage && !detailPage;
++    showingStorage=NO;
++    for(NSView *v in storagePage)v.hidden=YES;
++    button.title=detailPage?@"常用功能":@"显示与供电";
++    for(NSView *v in generalPage)v.hidden=detailPage;
++    for(NSView *v in controlPage)v.hidden=!detailPage;
++    delivery.clear();[self refresh:YES];
++}
++- (void)showStorage:(id)sender {
++    detailPage=NO;showingStorage=YES;
++    for(NSView *v in generalPage)v.hidden=YES;
++    for(NSView *v in controlPage)v.hidden=YES;
++    for(NSView *v in storagePage)v.hidden=NO;
++    pageButton.title=@"返回首页";
++    delivery.clear();[self refresh:YES];
++}
++- (void)homeFolder:(id)sender {
++    if(![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:NSHomeDirectory() isDirectory:YES]])
++        [self say:@"访达未能打开个人文件夹。"];
++}
++- (void)makeStorage {
++    [self label:@"内置存储" x:18 y:55 w:230 size:18 bold:YES];
++    [self button:@"刷新" action:@selector(showStorage:) x:275 y:48 w:87];
++    [self label:@"macOS 数据卷  ·  APFS" x:18 y:87 w:340 size:13 bold:NO];
++    dataTotal=[self label:@"" x:18 y:115 w:340 size:16 bold:YES];
++    dataBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,149,340,15)];
++    dataBar.indeterminate=NO;dataBar.minValue=0;dataBar.maxValue=100;
++    dataBar.displayedWhenStopped=YES;dataBar.style=NSProgressIndicatorStyleBar;
++    [dataBar setAccessibilityLabel:@"数据卷已用比例"];
++    [canvas addSubview:dataBar];
++    dataUsed=[self label:@"" x:18 y:177 w:340 size:14 bold:NO];
++    dataFree=[self label:@"" x:18 y:207 w:340 size:14 bold:YES];
++    dataReserve=[self label:@"" x:18 y:237 w:340 size:14 bold:NO];
++    [self rule:273];
++    [self label:@"挂载与访问" x:18 y:291 w:340 size:15 bold:YES];
++    dataVisibility=[self label:@"" x:18 y:319 w:340 size:13 bold:NO];
++    [self label:@"只统计数据卷，不合并系统卷或外接磁盘。" x:18 y:346 w:340 size:13 bold:NO];
++    [self label:@"保留空间是空闲空间中用户暂不可用的部分。" x:18 y:370 w:340 size:13 bold:NO];
++    [self rule:410];
++    memory=[self label:@"" x:18 y:425 w:340 size:14 bold:YES];
++    [self button:@"在访达中打开个人文件夹" action:@selector(homeFolder:) x:13 y:461 w:349];
++}
++- (void)updateStorage {
++    const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
++    memory.stringValue=[NSString stringWithFormat:@"系统可见内存  %.1f GiB",gib(ram)];
++    // Only trust the exact local Data filesystem. statfs can otherwise succeed
++    // on the parent when the directory exists but its volume is not mounted.
++    struct statfs st={};
++    const bool found=statfs(dataPath,&st)==0 &&
++        isDataVolume(st.f_mntonname,st.f_fstypename,st.f_flags&MNT_LOCAL,st.f_flags&(MNT_ROOTFS|MNT_UNION));
++    const Space disk=found?Space::measure(st.f_blocks,st.f_bfree,st.f_bavail,st.f_bsize):Space{};
++    const bool ro=found && (st.f_flags&MNT_RDONLY);
++    if(found) {
++        dataVisibility.stringValue=[NSString stringWithFormat:@"数据卷  ·  %@  ·  %@",
++            ro?@"只读":@"读写",st.f_flags&MNT_DONTBROWSE?@"已标记为隐藏":@"未标记隐藏"];
++    } else dataVisibility.stringValue=@"未识别到已挂载的本机 APFS 数据卷";
++    dataBar.hidden=!disk.valid();
++    dataBar.doubleValue=disk.percent();
++    if(!disk.valid()) {
++        capacity.stringValue=@"数据卷容量暂不可用";
++        dataTotal.stringValue=@"暂时无法读取容量";
++        dataUsed.stringValue=@"已用    —";dataFree.stringValue=@"可用    —";
++        dataReserve.stringValue=@"保留    —";return;
++    }
++    capacity.stringValue=ro?@"数据卷只读":[NSString stringWithFormat:@"可用 %.1f / %.1f GB",gb(disk.available),gb(disk.total)];
++    dataTotal.stringValue=[@"总计    " stringByAppendingString:spacePair(disk.total)];
++    dataUsed.stringValue=[NSString stringWithFormat:@"已用    %@  (%.1f%%)",spacePair(disk.used),disk.percent()];
++    dataFree.stringValue=ro?@"可用    卷为只读":[@"可用    " stringByAppendingString:spacePair(disk.available)];
++    dataReserve.stringValue=[@"保留    " stringByAppendingString:spacePair(disk.reserved)];
++}
++- (BOOL)allowsNewRequests {
++    const auto stay=counter("kern.tb321fu_stay");
++    if(stay==2400)return YES;
++    return stay==480 && NSProcessInfo.processInfo.systemUptime<345;
++}
++- (void)updateControls:(double)now {
++    const auto stat=Live33::decode(counter("kern.tb321fu_status33"));
++    const auto rate=counter("kern.tb321fu_rate"),care=counter("kern.tb321fu_charge");
++    const auto mirror=counter("kern.tb321fu_dp");
++    int fps=delivery.observe(counter("kern.tb321fu_delivered"),now);
++    const bool available=stat.valid && rate!=absent && care!=absent && mirror!=absent;
++    NSString *rpm=stat.scan && fps>0 ? [NSString stringWithFormat:@"%d Hz",stat.scan]:@"待采样";
++    scanLabel.stringValue=available?[NSString stringWithFormat:@"扫描 %@   ·   调度 %@   ·   GPU %d 帧/秒",
++        rpm,stat.cap && fps>0 ? @(stat.cap):@"—",fps<0?0:fps]:@"当前系统未提供 0033 接口";
++    if(available && fps<0)scanLabel.stringValue=@"等待下一次采样，请移动窗口观察…";
++    NSArray *states=@[@"系统控制",@"等待达到 80%",@"已读回零上限，核对电流中",@"连续两次电池净电流 ≤ 100 mA",
++        @"未检测到外接电源",@"电量、温度或采样条件不满足",@"请求被拒，请先恢复",
++        @"固件限值已变，停止接管",@"读回未确认，请检查充电状态",@"电池电流偏大，退出接管",@"已读回原电流上限"];
++    chargeLabel.stringValue=available?[NSString stringWithFormat:@"%@ · %@",care==1?@"限充":care==2?@"旁路":@"恢复",states[stat.care]]:@"仅支持电量提醒";
++    linkLabel.stringValue=available?dpLabel(counter("kern.tb321fu_dp_state"),counter("kern.tb321fu_dp_start"),-1):@"请在常用功能查看外屏状态";
++    bridgeLabel.stringValue=(@[@"未确认 HDMI 转换器",@"HDMI 模式读回未确认",@"转换器已在 HDMI 模式",@"已切换并读回 HDMI 模式"])[stat.bridge];
++    const int values[]={0,60,120,0,1,2,0,1};
++    const BOOL open=[self allowsNewRequests];
++    if(!open)bridgeLabel.stringValue=@"倒计时收尾或时限未知，仅可恢复充电并关闭镜像。";
++    for(NSButton *b in controls){
++        const auto key=b.tag<3?rate:b.tag<6?care:mirror;
++        const BOOL selected=key==values[b.tag];
++        b.state=selected?NSControlStateValueOn:NSControlStateValueOff;
++        b.font=selected?[NSFont boldSystemFontOfSize:13]:[NSFont systemFontOfSize:13];
++        b.enabled=available && !manualRunning && !warming && !selected && (open || b.tag==3 || b.tag==6) &&
++            (b.tag!=7 || CGDisplayRotation(CGMainDisplayID())==90);
++    }
++}
++- (void)applyControl:(NSButton *)sender {
++    const NSInteger i=sender.tag;
++    if(i<0 || i>=8 || ![controls containsObject:sender] || !sender.enabled ||
++       !console() || !awake() || manualRunning || warming || !detailPage ||
++       !Live33::decode(counter("kern.tb321fu_status33")).valid)return;
++    if(i==7 && CGDisplayRotation(CGMainDisplayID())!=90)return;
++    if(![self allowsNewRequests] && i!=3 && i!=6)return;
++    // Only literal keys and values from this allowlist enter the authorization dialog.
++    NSArray *choices=@[@"rate=0",@"rate=60",@"rate=120",@"charge=0",@"charge=1",@"charge=2",@"dp=0",@"dp=1"];
++    NSString *source=[NSString stringWithFormat:@"do shell script \"/usr/sbin/sysctl -w kern.tb321fu_%@\" with administrator privileges",choices[i]];
++    NSTask *task=[NSTask new];
++    task.executableURL=[NSURL fileURLWithPath:@"/usr/bin/osascript"];
++    task.arguments=@[@"-e",source];
++    task.standardOutput=NSFileHandle.fileHandleWithNullDevice;
++    task.standardError=NSFileHandle.fileHandleWithNullDevice;
++    task.terminationHandler=^(NSTask *t){
++        dispatch_async(dispatch_get_main_queue(),^{
++            self->manualRunning=NO;
++            [self say:t.terminationReason==NSTaskTerminationReasonExit && !t.terminationStatus?
++                @"请求已提交。请等待状态更新，充电电流需多次采样。":@"已取消或系统拒绝请求。"];
++            [self refresh:YES];
++        });
++    };
++    manualRunning=YES;
++    if(![task launchAndReturnError:nil]){manualRunning=NO;[self say:@"无法启动系统授权。"];}
++    [self refresh:YES];
++}
++- (void)makePanel {
++    popup=[NSPopover new];
++    popup.behavior=NSPopoverBehaviorTransient;
++    popup.animates=NO;popup.delegate=self;
++    canvas=[[Surface alloc] initWithFrame:NSMakeRect(0,0,width,height)];
++    [self label:@"Y700  控制中心" x:18 y:15 w:164 size:19 bold:YES];
++    pageButton=[self button:@"显示与供电" action:@selector(page:) x:179 y:9 w:113];
++    [self button:@"退出" action:@selector(exitPanel:) x:292 y:9 w:70];
++    NSUInteger first=canvas.subviews.count;
++    power=[self label:@"正在读取电池…" x:18 y:54 w:340 size:16 bold:YES];
++    detail=[self label:@"" x:18 y:80 w:341 size:13 bold:NO];
++    chargeSwitch=[self check:@"充到 80% 提醒" action:@selector(setReminder:) x:18 y:102 w:178];
++    chargeSwitch.toolTip=@"只做提示，不会暂停充电或改变供电方式。";
++    [self button:@"电池设置" action:@selector(settings:) x:251 y:98 w:111].tag=0;
++    [self rule:138];
++    display=[self label:@"内屏" x:18 y:149 w:217 size:14 bold:YES];
++    rotationLock=[self check:@"锁定方向" action:@selector(lock:) x:262 y:144 w:103];
++    turns=[NSMutableArray array];
++    for(int i=0;i<4;i++) {
++        NSButton *t=[self button:@[@"0°",@"90° 横屏",@"180°",@"270°"][i]
++            action:@selector(rotate:) x:13+88*i y:174 w:86];
++        t.tag=90*i; [turns addObject:t];
++    }
++    stayState=[self label:@"临时常亮" x:18 y:220 w:135 size:13 bold:NO];
++    durations=[NSMutableArray array];
++    for(int i=0;i<3;i++) {
++        NSButton *a=[self button:@[@"15 分",@"30 分",@"关闭"][i] action:@selector(stay:) x:155+i*70 y:211 w:69];
++        a.tag= i==0?15:i==1?30:0;[durations addObject:a];
++    }
++    [self rule:251];
++    keys=[self label:@"键盘" x:18 y:262 w:215 size:14 bold:YES];
++    [self button:@"显示屏幕键盘" action:@selector(showKeyboard:) x:223 y:254 w:139];
++    followSwitch=[self check:@"接入实体键盘时收起屏幕键盘" action:@selector(setFollow:) x:18 y:286 w:333];
++    followSwitch.toolTip=@"仅本次运行。只还原由控制中心收起的面板，不关闭系统辅助功能。";
++    [self rule:321];
++    usb=[self label:@"USB" x:18 y:334 w:340 size:13 bold:NO];
++    dp=[self label:@"外屏" x:18 y:358 w:340 size:13 bold:NO];
++    capacity=[self label:@"" x:18 y:382 w:229 size:13 bold:NO];
++    [self button:@"存储详情" action:@selector(showStorage:) x:249 y:376 w:113];
++    [self rule:410];
++    warmState=[self label:@"图形预热" x:18 y:426 w:235 size:14 bold:YES];
++    warmButton=[self button:@"开始预热" action:@selector(startWarm:) x:249 y:418 w:113];
++    warmButton.toolTip=@"在空闲时编译显示着色器并运行两个小型图像滤镜。效果依赖驱动缓存。";
++    [self button:@"显示设置" action:@selector(settings:) x:13 y:461 w:116].tag=1;
++    [self button:@"声音设置" action:@selector(settings:) x:130 y:461 w:116].tag=2;
++    [self button:@"键盘设置" action:@selector(settings:) x:247 y:461 w:115].tag=3;
++    NSUInteger boundary=canvas.subviews.count;
++    generalPage=[canvas.subviews subarrayWithRange:NSMakeRange(first,boundary-first)];
++    [self makeControls];
++    controlPage=[canvas.subviews subarrayWithRange:NSMakeRange(boundary,canvas.subviews.count-boundary)];
++    for(NSView *v in controlPage)v.hidden=YES;
++    NSUInteger storageStart=canvas.subviews.count;
++    [self makeStorage];
++    storagePage=[canvas.subviews subarrayWithRange:NSMakeRange(storageStart,canvas.subviews.count-storageStart)];
++    for(NSView *v in storagePage)v.hidden=YES;
++    flash=[NSTextField wrappingLabelWithString:@""];
++    flash.frame=NSMakeRect(18,505,width-36,49);
++    flash.font=[NSFont systemFontOfSize:13];flash.textColor=NSColor.secondaryLabelColor;
++    [canvas addSubview:flash];
++    NSViewController *vc=[NSViewController new];
++    vc.view=canvas;popup.contentViewController=vc;popup.contentSize=NSMakeSize(width,height);
++}
++- (void)say:(NSString *)s {
++    flash.stringValue=s;
++    messageUntil=NSProcessInfo.processInfo.systemUptime+12;
++}
++- (void)settings:(NSButton *)sender {
++    NSArray *panes=@[@"com.apple.preference.battery",@"com.apple.preference.displays",
++                     @"com.apple.preference.sound",@"com.apple.preference.universalaccess?Keyboard"];
++    NSURL *url=[NSURL URLWithString:[@"x-apple.systempreferences:" stringByAppendingString:panes[sender.tag]]];
++    if(![NSWorkspace.sharedWorkspace openURL:url])[self say:@"无法打开此面板，请从系统设置进入。"];
++}
++- (void)exitPanel:(id)sender { [NSApp terminate:sender]; }
++- (void)toggle:(id)sender {
++    if(popup.shown) { [popup performClose:nil];return; }
++    if(!console() || !awake())return;
++    [NSApp activateIgnoringOtherApps:YES];
++    [popup showRelativeToRect:bar.button.bounds ofView:bar.button preferredEdge:NSRectEdgeMinY];
++    [self schedulePulse];
++    [self refresh:YES];
++}
++- (void)popoverDidClose:(NSNotification *)notification {
++    frames={};
++    delivery.clear();
++    [self schedulePulse];
++}
++- (void)stopStay {
++    [expiry invalidate];expiry=nil;
++    if(hold){[NSProcessInfo.processInfo endActivity:hold];hold=nil;}
++    endAt=0;stayState.stringValue=@"临时常亮";
++    durations.lastObject.enabled=NO;
++}
++- (void)stay:(NSButton *)sender {
++    [self stopStay];
++    if(!sender.tag || !console() || !awake())return;
++    if(sender.tag!=15 && sender.tag!=30)return;
++    NSTimeInterval seconds=sender.tag*60;
++    hold=[NSProcessInfo.processInfo beginActivityWithOptions:NSActivityIdleDisplaySleepDisabled
++            reason:@"用户选择临时保持平板亮屏"];
++    if(!hold){[self say:@"系统未接受常亮请求。"];return;}
++    endAt=NSProcessInfo.processInfo.systemUptime+seconds;
++    expiry=[NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer *timer){
++        if(self->expiry==timer)[self stopStay];
++    }];
++    [self refresh:YES];
++}
++- (void)setReminder:(NSButton *)button {
++    alarm={};notice=NO;
++    [NSUserDefaults.standardUserDefaults setBool:button.state==NSControlStateValueOn forKey:@"chargeReminder"];
++    [self say:button.state==NSControlStateValueOn?@"接电达到 80% 后在菜单栏提醒，充电仍由系统控制。":@"已关闭电量提醒。"];
++    [self refresh:YES];
++}
++- (void)restoreKeyboard {
++    if(!hiddenByPanel)return;
++    if(hiddenByPanel.terminated || !hiddenByPanel.hidden) { hiddenByPanel=nil;return; }
++    if(!console())return;
++    if([hiddenByPanel unhide]) hiddenByPanel=nil;
++    else [self say:@"屏幕键盘未能恢复，请点「显示屏幕键盘」。"];
++}
++- (void)detectKeyboard {
++    BOOL enabled=followSwitch.state==NSControlStateValueOn;
++    cable=externalKeyboard();
++    if(hiddenByPanel && (hiddenByPanel.terminated || !hiddenByPanel.hidden))hiddenByPanel=nil;
++    NSRunningApplication *app=enabled?keyboardApp():nil;
++    BOOL safe=app && keyboardOnly() && console() && awake();
++    switch(follow.step(cable,enabled,hiddenByPanel!=nil,safe)) {
++        case Action::Restore: [self restoreKeyboard];break;
++        case Action::Hide:
++            if(app.hidden)break;
++            if([app hide])hiddenByPanel=app;
++            else [self say:@"系统不允许收起此键盘，未改变任何辅助功能设置。"];
++            break;
++        default:break;
++    }
++    keys.stringValue=cable==Cable::Present?@"已接实体键盘":cable==Cable::Absent?@"未检测到实体键盘":@"键盘状态未知";
++    if(enabled && cable==Cable::Present && !safe)
++        keys.stringValue=@"已接键盘 · 联动暂停";
++}
++- (void)setFollow:(NSButton *)sender {
++    follow={};
++    if(sender.state!=NSControlStateValueOn)[self restoreKeyboard];
++    [self detectKeyboard];
++    [self say:sender.state==NSControlStateValueOn?@"本次运行有效。手动显示后，本次连接不再自动收起。":@"已关闭键盘联动。"];
++}
++- (void)showKeyboard:(id)sender {
++    if(!console() || !awake())return;
++    follow.tried=true;
++    [self restoreKeyboard];
++    NSRunningApplication *app=keyboardApp();
++    if(app && app.hidden)[app unhide];
++    [self runHelper:[tools stringByAppendingString:@"boe-keyboard"] command:nil args:@[@"--show"]
++               ok:@"已请求显示。若被最小化，请打开桌面的「屏幕键盘」。"];
++}
++- (BOOL)canTurn {
++    const auto request=counter("kern.tb321fu_dp"),stage=counter("kern.tb321fu_dp_state");
++    const BOOL legacy=request==absent && stage==absent;
++    uint32_t displays=0;
++    if(CGGetOnlineDisplayList(0,nullptr,&displays)!=kCGErrorSuccess)return NO;
++    return turnAllowed(displays,legacy || request==0?0:1,legacy || stage==0?0:1,
++                       awake(),console()) && !manualRunning && !warming;
++}
++- (void)rotate:(NSButton *)button {
++    if(![self canTurn]){[self say:@"请先结束外屏测试，并确认只有一块内屏在线。"];return;}
++    NSString *key=nil;
++    switch(button.tag) {
++        case 0:key=@"0";break;
++        case 90:key=@"restore";break;
++        case 180:key=@"180";break;
++        case 270:key=@"270";break;
++        default:return;
++    }
++    [self runHelper:[tools stringByAppendingString:@"boe-rotate.js"] command:@"/usr/bin/osascript"
++               args:@[@"-l",@"JavaScript",[tools stringByAppendingString:@"boe-rotate.js"],key]
++               ok:@"方向已回读确认，保留当前分辨率。"];
++}
++- (void)lock:(NSButton *)button {
++    [button setState:locked()?NSControlStateValueOn:NSControlStateValueOff];
++    if(!console() || !awake())return;
++    NSString *script=[tools stringByAppendingString:@"boe-rotation-lock.sh"];
++    [self runHelper:script command:@"/bin/sh" args:@[script] ok:locked()?@"已解除方向锁。":@"已锁定当前方向。"];
++}
++- (void)runHelper:(NSString *)path command:(NSString *)cmd args:(NSArray *)args ok:(NSString *)ok {
++    if(manualRunning || warming){[self say:@"请等待当前操作完成。"];return;}
++    if(!console() || !awake() || !helper(path)) {
++        [self say:@"此系统缺少相应的 BOE 助手，或当前不是平板桌面会话。"];return;
++    }
++    NSTask *job=[NSTask new];
++    job.executableURL=[NSURL fileURLWithPath:cmd?:path];
++    job.arguments=args;
++    job.standardOutput=NSFileHandle.fileHandleWithNullDevice;
++    job.standardError=NSFileHandle.fileHandleWithNullDevice;
++    job.terminationHandler=^(NSTask *task){
++        dispatch_async(dispatch_get_main_queue(),^{
++            self->manualRunning=NO;
++            [self say:task.terminationStatus==0?ok:@"助手未确认操作完成，请查看当前设置。"];
++            [self refresh:YES];
++        });
++    };
++    manualRunning=YES;
++    if(![job launchAndReturnError:nil]){manualRunning=NO;[self say:@"无法启动系统助手。"];return;}
++    [self say:@"正在等待系统确认…"];
++    [self refresh:YES];
++}
++- (void)updateGauge:(BOOL)sample {
++    gauge=battery();
++    NSString *head=gauge.external==1?(gauge.charging==1?@"充电中":@"外接供电"):gauge.external==0?@"使用电池":@"供电未知";
++    NSString *percent=gauge.valid()?[NSString stringWithFormat:@"%lld%%",gauge.percent]:@"—";
++    const double watts=gauge.watts();
++    NSString *flow=!isfinite(watts)?@"功率未知":watts>0?@"净充入":watts<0?@"净放电":@"电池端";
++    power.stringValue=[NSString stringWithFormat:@"%@   %@   %@ %@",percent,head,flow,
++                       isfinite(watts)?number(fabs(watts),@"W"):@""];
++    NSString *eta=gauge.eta()?[NSString stringWithFormat:@"  ·  %@ %lld 分钟",gauge.ma>0?@"充满约需":@"预计剩余",gauge.minutes]:@"";
++    detail.stringValue=[NSString stringWithFormat:@"电池温度 %@%@",number(gauge.temperature(),@"℃"),eta];
++    if(sample && chargeSwitch.state==NSControlStateValueOn) {
++        if(alarm.update(gauge)){notice=YES;NSBeep();}
++        if(!alarm.announced)notice=NO;
++    }
++    bar.button.title=[NSString stringWithFormat:notice?@"Y700  %@  ⚑":@"Y700  %@",percent];
++    bar.button.toolTip=notice?@"电量已达到提醒阈值":power.stringValue;
++}
++- (void)refresh:(BOOL)force {
++    if(sleeping || paused || quitting)return;
++    if(!console() || !awake()) {
++        [self stopStay];[self restoreKeyboard];return;
++    }
++    const double now=NSProcessInfo.processInfo.systemUptime;
++    if(hold && now>=endAt)[self stopStay];
++    const BOOL sample=!lastGauge || now-lastGauge>=9.9;
++    if(sample || force)[self updateGauge:sample];
++    if(sample)lastGauge=now;
++    if(!force && (popup.shown || hiddenByPanel || followSwitch.state==NSControlStateValueOn))[self detectKeyboard];
++    if(!popup.shown && !force)return;
++    if(detailPage)[self updateControls:now];
++    if(popup.shown && !detailPage && (sample || force))[self updateStorage];
++    if(hold)stayState.stringValue=[NSString stringWithFormat:@"常亮剩余 %.0f 分钟",ceil((endAt-now)/60.0)];
++    durations.lastObject.enabled=hold!=nil;
++    CGDirectDisplayID screen=CGMainDisplayID();
++    CGDisplayModeRef mode=CGDisplayCopyDisplayMode(screen);
++    NSString *size=mode?[NSString stringWithFormat:@"  %zu × %zu",CGDisplayModeGetWidth(mode),CGDisplayModeGetHeight(mode)]:@"";
++    if(mode)CGDisplayModeRelease(mode);
++    display.stringValue=[NSString stringWithFormat:@"主屏  %.0f°%@",CGDisplayRotation(screen),size];
++    rotationLock.state=locked()?NSControlStateValueOn:NSControlStateValueOff;
++    rotationLock.enabled=!manualRunning && !warming && helper([tools stringByAppendingString:@"boe-rotation-lock.sh"]);
++    const BOOL turn=[self canTurn] && helper([tools stringByAppendingString:@"boe-rotate.js"]);
++    for(NSButton *b in turns) b.enabled=turn;
++    const auto role=counter("kern.tb321fu_usb"),lux=counter("kern.tb321fu_lux");
++    NSString *light=lux>0?[NSString stringWithFormat:@"   ·   环境光 %.0f lux",lux/1000.0]:@"";
++    usb.stringValue=[NSString stringWithFormat:@"USB   %@%@",usbLabel(role),light];
++    const auto state=counter("kern.tb321fu_dp_state"),gate=counter("kern.tb321fu_dp_start");
++    const auto n=counter("kern.tb321fu_dp_frames");
++    dp.stringValue=[@"外屏   " stringByAppendingString:dpLabel(state,gate,frames.observe(state==absent?-1:int(state),n))];
++    if(state!=absent)
++        dp.toolTip=[NSString stringWithFormat:@"状态 %lld · 原因 %@ · 累计 %@",state,
++            gate==absent?@"—":@(uint32_t(gate)&31),n==absent?@"—":@(uint32_t(n))];
++    else dp.toolTip=nil;
++    if(!warming)[self updateWarm];
++    if(now>=messageUntil) {
++        flash.stringValue=notice?@"电量已达到 80%。提醒不会暂停充电。":showingStorage?
++            @"GB 用十进制，GiB 用二进制。同一空间用两种单位显示。":!turn?
++            @"屏幕方向仅在内屏单独工作且外屏测试已结束时可选。":@"90° 可恢复开机横屏。USB 模式和提交计数由驱动报告。";
++    }
++}
++- (void)loadBudget {
++    domain=[NSString stringWithFormat:@"warm.%s.%@",warmKey,NSProcessInfo.processInfo.operatingSystemVersionString];
++    NSDictionary *v=[NSUserDefaults.standardUserDefaults dictionaryForKey:domain];
++    budget.done=unsigned(integer(v[@"done"]))&15u;
++    for(unsigned i=0;i<stages;++i){
++        int64_t value=integer(v[@(i).stringValue]);
++        if(value!=absent)budget.failures[i]=(value>=0 && value<=2)?unsigned(value):2;
++    }
++}
++- (BOOL)saveBudget {
++    NSMutableDictionary *v=[@{@"done":@(budget.done)} mutableCopy];
++    for(unsigned i=0;i<stages;++i)v[@(i).stringValue]=@(budget.failures[i]);
++    [NSUserDefaults.standardUserDefaults setObject:v forKey:domain];
++    return [NSUserDefaults.standardUserDefaults synchronize];
++}
++- (void)updateWarm {
++    unsigned ok=0,blocked=0;
++    for(unsigned i=0;i<stages;++i){
++        if(budget.done&(1u<<i)) ++ok;
++        if(budget.failures[i]>=2)++blocked;
++    }
++    warmButton.enabled=!warming && !manualRunning && ok+blocked<stages;
++    warmButton.title=ok==stages?@"已完成":blocked+ok>=stages?@"已停止":@"开始预热";
++    warmState.stringValue=blocked?[NSString stringWithFormat:@"预热 %u/4 · 暂停 %u 项",ok,blocked]:
++        [NSString stringWithFormat:@"图形预热   %u/4",ok];
++}
++- (void)endWarm:(NSString *)reason {
++    warming=NO;
++    [self updateWarm];
++    [self say:reason];
++}
++- (void)nextStage {
++    if(!warming || child || quitting)return;
++    while(currentStage<int(stages) && !budget.can(currentStage)) ++currentStage;
++    if(currentStage==int(stages)){
++        [self endWarm:budget.done==15?@"两种着色器和两个图像滤镜均通过。缓存效果取决于驱动。":@"本轮未全部完成。首次失败可手动重试，连续失败两次的项目会暂停。"];
++        return;
++    }
++    if(paused || sleeping || !mayWarm()) {
++        [self endWarm:@"已暂停。请保持单屏、电量至少 25%、电池 5 至 40 ℃ 且系统空闲。"];return;
++    }
++    const unsigned i=unsigned(currentStage);
++    const Budget saved=budget;
++    if(!budget.start(i) || ![self saveBudget]){
++        budget=saved;[self endWarm:@"无法保存进度，预热未启动。"];return;
++    }
++    child=[NSTask new];
++    child.executableURL=NSBundle.mainBundle.executableURL;
++    child.arguments=@[@"--warm",@(i).stringValue];
++    child.standardError=NSFileHandle.fileHandleWithNullDevice;
++    child.standardOutput=NSFileHandle.fileHandleWithNullDevice;
++    warmState.stringValue=@[@"预热 · 颜色查表",@"预热 · 整数转换",@"预热 · 模糊",@"预热 · 缩放"][i];
++    __weak Panel *owner=self;
++    child.terminationHandler=^(NSTask *finished){
++        dispatch_async(dispatch_get_main_queue(),^{
++            Panel *self=owner;
++            if(!self)return;
++            if(self->child!=finished)return;
++            self->child=nil;
++            const int status=finished.terminationStatus;
++            const BOOL exited=finished.terminationReason==NSTaskTerminationReasonExit;
++            if(!self->warming || (exited && (status==30 || status==31))) {
++                self->budget=saved;[self saveBudget];
++                [self endWarm:status==31?@"未找到 Adreno 750，已停止。":@"已暂停，未计入失败次数。"];return;
++            }
++            if(exited && status==0) {
++                self->budget.finish(i);
++                if(![self saveBudget]){[self endWarm:@"无法保存预热进度，已停止。"];return;}
++            }
++            self->currentStage++;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{[self nextStage];});
++        });
++    };
++    if(![child launchAndReturnError:nil]){
++        child=nil;budget=saved;[self saveBudget];
++        [self endWarm:@"本次未能启动图形助手。"];return;
++    }
++}
++- (void)startWarm:(id)sender {
++    if(warming || child || manualRunning)return;
++    warming=YES;currentStage=0;
++    warmButton.enabled=NO;
++    [self say:@"只处理内部生成的图案。切换用户、熄屏或睡眠会暂停。"];
++    [self nextStage];
++}
++- (void)pause:(NSNotification *)event {
++    if([event.name isEqualToString:NSWorkspaceSessionDidResignActiveNotification])paused=YES;
++    else sleeping=YES;
++    warming=NO;
++    if(child.running)[child terminate];
++    [self stopStay];
++    [self restoreKeyboard];
++    [popup performClose:nil];
++    follow={};frames={};
++    [self schedulePulse];
++}
++- (void)resume:(NSNotification *)event {
++    if([event.name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification])paused=NO;
++    else sleeping=NO;
++    if(!sleeping && !paused){
++        [self restoreKeyboard];
++        [self refresh:YES];
++    }
++    [self schedulePulse];
++}
++- (void)schedulePulse {
++    [pulse invalidate];pulse=nil;
++    if(quitting)return;
++    const double tick=interval(popup.shown,followSwitch.state==NSControlStateValueOn || hiddenByPanel,hold!=nil,paused || sleeping);
++    __weak Panel *weakOwner=self;
++    pulse=[NSTimer scheduledTimerWithTimeInterval:tick repeats:NO block:^(NSTimer *timer){
++        @autoreleasepool {
++            Panel *owner=weakOwner;
++            [owner refresh:NO];[owner schedulePulse];
++        }
++    }];
++    pulse.tolerance=tick/8;
++}
++- (void)applicationDidFinishLaunching:(NSNotification *)note {
++    if(!console() || [NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier].count>1) {
++        [NSApp terminate:nil];return;
++    }
++    bar=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
++    bar.button.title=@"Y700";
++    bar.button.target=self;
++    bar.button.action=@selector(toggle:);
++    [self makePanel];[self loadBudget];[self updateWarm];
++    chargeSwitch.state=[NSUserDefaults.standardUserDefaults boolForKey:@"chargeReminder"]?NSControlStateValueOn:NSControlStateValueOff;
++    auto notes=NSWorkspace.sharedWorkspace.notificationCenter;
++    for(NSString *name in @[NSWorkspaceWillSleepNotification,NSWorkspaceScreensDidSleepNotification,
++                           NSWorkspaceSessionDidResignActiveNotification])
++        [notes addObserver:self selector:@selector(pause:) name:name object:nil];
++    for(NSString *name in @[NSWorkspaceDidWakeNotification,NSWorkspaceScreensDidWakeNotification,
++                           NSWorkspaceSessionDidBecomeActiveNotification])
++        [notes addObserver:self selector:@selector(resume:) name:name object:nil];
++    [self detectKeyboard];[self refresh:YES];
++    [self schedulePulse];
++    dispatch_async(dispatch_get_main_queue(),^{
++        if(!self->popup.shown && !self->quitting)[self toggle:nil];
++    });
++}
++- (void)applicationWillTerminate:(NSNotification *)note {
++    quitting=YES;
++    [pulse invalidate];
++    [self pause:nil];
++    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
++}
++@end
++int main(int argc,char **argv) {
++    @autoreleasepool {
++        if(argc==3 && !strcmp(argv[1],"--warm") && strlen(argv[2])==1 && argv[2][0]>='0' && argv[2][0]<'4') {
++            alarm(18);
++            return warm(unsigned(argv[2][0]-'0'));
++        }
++        if((argc>1 && !strcmp(argv[1],"--warm")) || !console())return 64;
++        [NSApplication sharedApplication];
++        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
++        __attribute__((objc_precise_lifetime)) Panel *owner=[Panel new];
++        NSApp.delegate=owner;
++        [NSApp run];
++    }
++    return 0;
++}
+diff --git a/apps/boe-panel/shaders.py b/apps/boe-panel/shaders.py
+new file mode 100755
+index 0000000..8e59af2
+--- /dev/null
++++ b/apps/boe-panel/shaders.py
+@@ -0,0 +1,17 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++# Source: motion/boe-present.mm shader sources and the 0032K presenter.
++import re, sys, hashlib
++from pathlib import Path
++p=Path(__file__).resolve().parents[2]/'patches/boe-graphics/present/output/motion/boe-present.mm'
++shaders=re.findall(rb'R"MSL\((.*?)\)MSL"',p.read_bytes().replace(b'\r\n',b'\n'),re.S)
++expected=['189328d8b6cb5894f05334914bb6087b39c181484b677cc8e863b70a445049b5',
++          'de662335efe69d0d0caf3025947bb73ae4681b9060d334b6948957371e019956']
++if [hashlib.sha256(k).hexdigest() for k in shaders]!=expected:
++    raise SystemExit('Recheck the shader sources against the target BOE presenter')
++header='// SPDX-License-Identifier: MIT\n// Source: BOE motion/boe-present.mm\n'
++for n,s in zip(('tableSource','integerSource'),shaders):
++    header+='static const char '+n+'[]=R"MSL('+s.decode('utf8')+')MSL";\n'
++version=hashlib.sha256(b''.join(shaders)+Path(__file__).with_name('Warm.h').read_bytes()).hexdigest()[:16]
++header+='static const char warmKey[]="'+version+'";\n'
++(Path(sys.argv[1])/'Shaders.inc').write_text(header,encoding='utf8')
+diff --git a/apps/boe-panel/test.cpp b/apps/boe-panel/test.cpp
+new file mode 100644
+index 0000000..cd90d40
+--- /dev/null
++++ b/apps/boe-panel/test.cpp
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Source: synthetic 0026 gauge readings, 0032K port status and app policies.
++#include "Policy.h"
++#include "Storage.h"
++#include <cassert>
++#include <cstdio>
++#include <initializer_list>
++using namespace panel;
++
++static Battery pack() { return {79,100,1,1,8200,2500,3011,45}; }
++int main() {
++    assert(isDataVolume("/System/Volumes/Data","apfs",true,false));
++    for(auto path:{"/","/Volumes/Data","/System/Volumes/Data1","/System/Volumes/Data/Volumes/Data",
++                   "/System/Volumes/VM","/Volumes/Y700 Data","/System/Volumes/Preboot"})
++        assert(!isDataVolume(path,"apfs",true,false));
++    assert(!isDataVolume(nullptr,"apfs",true,false) && !isDataVolume(dataPath,nullptr,true,false));
++    assert(!isDataVolume(dataPath,"apfs",false,false) && !isDataVolume(dataPath,"apfs",true,true));
++    assert(!isDataVolume(dataPath,"exfat",true,false));
++    for(unsigned n:{128u,200u}) {
++        const uint64_t blocks=uint64_t(n)<<18;
++        auto disk=Space::measure(blocks,blocks/2,blocks/4,4096);
++        assert(disk.valid() && gib(disk.total)==n && disk.percent()==50.);
++        assert(gib(disk.available)==n/4 && gib(disk.reserved)==n/4);
++        assert(disk.used+disk.available+disk.reserved==disk.total);
++        if(n==200)assert(gb(disk.total)>214.74 && gb(disk.total)<214.75);
++    }
++    for(unsigned n=1;n<45;n++)for(unsigned f=0;f<=n;f++)for(unsigned a=0;a<=f;a++) {
++        auto disk=Space::measure(n,f,a,512);
++        assert(disk.valid() && disk.used+disk.available+disk.reserved==disk.total);
++        assert(disk.available==a*512 && disk.percent()>=0 && disk.percent()<=100);
++    }
++    assert(!Space::measure(0,0,0,1).valid() && !Space::measure(1,0,0,0).valid());
++    assert(Space::measure(1,0,0,4096).percent()==100 && Space::measure(1,1,1,4096).percent()==0);
++    assert(!Space::measure(UINT64_MAX,0,0,512).valid() && !Space::measure(2,3,2,1).valid());
++    assert(!Space::measure(2,0,1,1).valid() && !Space::measure(2,1,UINT64_MAX,1).valid());
++    puts("PASS BOE Data path, 128/200 GiB, free/reserved, empty/full and invalid statfs");
++    assert(!Live33::decode(absent).valid && !Live33::decode(-1).valid);
++    assert(!Live33::decode(144).valid && !Live33::decode(11<<16).valid);
++    for(int h:{0,60,120})for(int r:{0,60,120})for(int b=0;b<=3;++b)for(int q=0;q<=10;++q) {
++        auto s=Live33::decode(h+(r<<8)+(q<<16)+(b<<24));
++        assert(s.valid && s.scan==h && s.cap==r && s.care==q && s.bridge==b);
++    }
++    Delivery z;
++    assert(z.observe(1,1)==-1 && z.observe(121,2)==120 && z.observe(121,4)==0);
++    assert(z.observe(1,5)==-1 && z.observe(751,45)==-1 && z.observe(absent,46)==-1);
++    assert(z.observe(-3,48)==-1 && z.observe(2,49)==5);
++    assert(storage(0,1) && storage(1,1) && !storage(2,1) && !storage(0,0));
++    assert(gib(200ULL<<30)==200 && gib(12ULL<<30)==12 && gib(8ULL<<30)==8);
++    for(unsigned i=0;i<16;i++) {
++        const int tick=interval(i&1,i&2,i&4,i&8);
++        assert(tick==((i&8)?30:(i&3)?2:(i&4)?10:15));
++    }
++    puts("PASS capacity units, unknown volume and 16 polling modes");
++    Battery b=pack();
++    assert(fabs(b.watts()-20.5)<0.001 && fabs(b.temperature()-27.95)<0.01 && b.eta());
++    b.ma=-1500;
++    assert(fabs(b.watts()+12.3)<0.001 && !b.eta());
++    b.external=0;
++    assert(b.eta());
++    for(int64_t bad:{absent,int64_t(0),int64_t(1441),int64_t(65535)}) {
++        b.minutes=bad;assert(!b.eta());
++    }
++    for(int64_t bad:{absent,INT64_MAX,int64_t(-20001),int64_t(20001)}) {
++        b=pack();b.ma=bad;assert(isnan(b.watts()) && !b.eta());
++        b=pack();b.mv=bad;assert(isnan(b.watts()));
++        b=pack();b.dk=bad;assert(isnan(b.temperature()));
++    }
++    for(int n=-2;n<=102;n++) {
++        b=pack();b.percent=n;assert(b.valid()==(n>=0 && n<=100));
++    }
++    assert(!Battery{}.valid() && !Battery{}.eta());
++    b=pack();Reminder r;
++    auto check=[&](int percent,int power=1) {b.percent=percent;b.external=power;return r.update(b);};
++    assert(!check(79) && !check(80) && !check(79) && !check(80) && !check(-1));
++    assert(!check(80) && check(80));
++    for(int i=0;i<1000;++i)assert(!check(76+i%25));
++    assert(!check(80,0) && !check(80) && !check(81) && r.announced);
++    assert(!check(75) && !check(74) && !r.announced);
++    assert(!check(82) && check(83) && !check(87));
++    assert(!check(82,0) && !check(81,0) && !r.announced);
++    assert(!check(86,-1) && !check(88) && check(89));
++    puts("PASS signed battery flow, missing fields, ETA and 80% hysteresis");
++    for(unsigned flags=0;flags<8;++flags)
++        for(unsigned page=0;page<32;++page)
++            for(unsigned u=0;u<256;++u)
++                assert(keyboard(flags&1,flags&2,flags&4,page,u)==(flags==1 && page==1 && u==6));
++    Follow f;
++    const Cable yes=Cable::Present,no=Cable::Absent,doubt=Cable::Unknown;
++    const Action keep=Action::None,hide=Action::Hide,undo=Action::Restore;
++    auto step=[&](Cable c,bool owned=false,bool enabled=true,bool safe=true) {
++        return f.step(c,enabled,owned,safe);
++    };
++    assert(step(yes,false,false)==keep && step(yes)==keep && step(no)==keep);
++    assert(step(yes)==keep && step(yes)==hide && step(yes,true)==keep);
++    assert(step(no,true)==keep && step(yes,true)==keep && step(yes,true)==keep);
++    assert(step(no,true)==keep && step(no,true)==undo && step(no)==keep);
++    assert(step(yes)==keep && step(yes)==hide && step(doubt,true)==undo);
++    // Explicitly re-opening the keyboard cancels further hides on that cable.
++    assert(step(yes)==keep && step(yes)==keep && step(yes)==keep);
++    assert(step(no)==keep && step(no)==keep && step(yes)==keep && step(yes)==hide);
++    assert(step(yes,true,true,false)==undo && step(yes,false,true,false)==keep);
++    assert(step(yes,true,false)==undo && step(doubt)==keep);
++    puts("PASS 65536 HID roles, composite controls, debounce, missing sample, manual show and Dwell");
++    Frames frames;
++    assert(frames.observe(16,-2)==-1 && frames.observe(16,1)==3);
++    assert(frames.observe(16,1)==0 && frames.observe(16,0)==-1);
++    assert(frames.observe(16,absent)==-1 && frames.observe(16,20)==-1);
++    assert(frames.observe(4,20)==-1 && frames.observe(16,20)==-1);
++    for(int n=0;n<=3;n++) for(int req=0;req<3;req++)for(int s=0;s<=22;s++)
++        for(unsigned live=0;live<4;live++)
++            assert(turnAllowed(n,req,s,live&1,live&2)==(live==3 && n==1 && !req && !s));
++    puts("PASS 1104 display interlocks, DP loss, count reset and wrap");
++    for(unsigned flags=0;flags<32;flags++)
++        for(int pct=0;pct<=100;++pct) for(int dk:{0,2781,2782,3100,3131,3132,9999}) {
++            b=pack();b.percent=pct;b.dk=dk;
++            const bool permit=warmAllowed(b,flags&1,flags&2,flags&4,flags&8,flags&16);
++            assert(permit==(flags==3 && pct>=25 && dk>=2782 && dk<=3131));
++        }
++    for(unsigned mask=0;mask<256;++mask) {
++        Budget budget;
++        for(unsigned pass=0;pass<2;++pass)for(unsigned i=0;i<stages;++i) {
++            const bool expected=!pass || !(mask&(1u<<i));
++            assert(budget.start(i)==expected);
++            if(expected && (mask&(1u<<(i+4*pass))))budget.finish(i);
++        }
++        for(unsigned i=0;i<stages;++i){
++            const bool ok=mask&((1u<<i)|(1u<<(i+4)));
++            assert(!budget.start(i) && (budget.failures[i]==(ok?0u:2u)));
++            assert(bool(budget.done&(1u<<i))==ok);
++        }
++        assert(!budget.start(stages));
++    }
++    puts("PASS 22624 warmup gates, all 256 two-pass results, no third attempt");
++}
+diff --git a/apps/boe-power/integrate.py b/apps/boe-power/integrate.py
+new file mode 100755
+index 0000000..b638bf3
+--- /dev/null
++++ b/apps/boe-power/integrate.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++# BOE RC4 daily session hook. Transform bytes in memory before signing an image.
++from pathlib import Path
++import hashlib
++
++update=Path(__file__).resolve().with_name('update.sh')
++def h(path):
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++def daily(old):
++    # The original daily BOE early role gate is still the first branch.
++    start=b'echo "BOE session: started"\n'
++    hook=b'''# Verify the separately shipped script before running it as root.
++# Never hold up the display, login, audio or the watchdog renewal.
++(
++    policy=/private/var/ngpu/logstream/boe-update.sh
++    if [ -f "$policy" ] && [ ! -L "$policy" ] &&
++       [ "$(stat -f '%u:%g:%Lp:%l' "$policy")" = 0:0:644:1 ] &&
++       [ "$(shasum -a 256 "$policy" | cut -c1-64)" = "@pin@" ]; then
++        /bin/sh "$policy" boot
++    else
++        echo "BOE update guard: unavailable"
++    fi
++) &
++'''.replace(b'@pin@',h(update).encode())
++    delay=b'    if [ "$seat" = desktop ] && [ "$i" -gt 30 ]; then sleep 15; else sleep 3; fi'
++    limit=b'''    # Stop observer-only IORegistry and process scans after desktop settles.
++    # The display process is still waited for below. The stay job is independent.
++    if [ "$seat" = desktop ] && [ "$requested" = 1 ] && [ "$i" -ge 40 ]; then break; fi
++'''
++    assert old.count(start)==old.count(delay)==1 and old.index(b'data-reset=')<old.index(start)
++    return old.replace(start,start+hook).replace(delay,limit+delay)
++
+diff --git a/apps/boe-power/update.sh b/apps/boe-power/update.sh
+new file mode 100755
+index 0000000..3984e70
+--- /dev/null
++++ b/apps/boe-power/update.sh
+@@ -0,0 +1,163 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Local TB321FU BOE 26C5035r daily policy. Update host categories from
++# https://support.apple.com/en-us/101555 . No network requests or persistent job.
++set -u
++umask 077
++PATH=/usr/bin:/bin:/usr/sbin:/sbin
++LC_ALL=C
++export PATH LC_ALL
++db=/private/var/db/boe-os-update
++lock=/private/var/run/boe-os-update.lock
++hosts=/private/etc/hosts
++domain=/Library/Preferences/com.apple.SoftwareUpdate
++version=/System/Library/CoreServices/SystemVersion.plist
++begin='# BEGIN TB321FU BOE OS UPDATE v1'
++end='# END TB321FU BOE OS UPDATE v1'
++action=${1:-status}
++keys='AutomaticDownload AutomaticallyInstallMacOSUpdates'
++names='swscan.apple.com swdownload.apple.com swcdn.apple.com swdist.apple.com ig.apple.com skl.apple.com gdmf.apple.com mesu.apple.com updates.cdn-apple.com updates-http.cdn-apple.com'
++fail() { echo "BOE update guard: $1" >&2; exit 1; }
++case "$action" in boot|enable|restore|status) ;; *) fail 'expected status, enable or restore';; esac
++[ "$(id -u)" = 0 ] || fail 'requires administrator'
++if [ "$action" = boot ] || [ "$action" = enable ]; then
++    [ "$(plutil -extract ProductBuildVersion raw -o - "$version" 2>/dev/null)" = 26C5035r ] || fail 'unsupported system build'
++    sysctl -n kern.tb321fu_stay >/dev/null 2>&1 || fail 'missing board'
++    case " $(sysctl -n kern.bootargs 2>/dev/null) " in
++        *" data-reset="*) fail 'setup image';;
++        *" adsp=2 adsp-fw=/private/var/ngpu/boe184 "*) ;;
++        *) fail 'not the BOE daily profile';;
++    esac
++fi
++[ ! -L "$db" ] || fail 'unsafe state directory'
++if [ -e "$db" ]; then
++    [ -d "$db" ] && [ "$(stat -f '%u:%Lp' "$db")" = 0:700 ] || fail 'unexpected state permissions'
++fi
++mkdir "$lock" || fail 'busy'
++tmp=
++cleanup() {
++    if [ -n "$tmp" ]; then rm -f "$tmp"; fi
++    rm -f "$lock/original" "$lock/block" "$lock/seen" "$lock/candidate"
++    rmdir "$lock"
++}
++trap cleanup EXIT
++trap 'exit 1' HUP INT TERM
++if [ "$action" = boot ] && [ -f "$db/disabled" ]; then echo 'BOE update guard: disabled'; exit 0; fi
++if [ "$action" != status ]; then
++    [ -d "$db" ] || mkdir "$db" || fail 'state unavailable'
++    if [ "$action" = restore ]; then
++        : > "$db/disabled" || fail 'cannot persist opt-out'
++    fi
++fi
++
++# Only remove the complete, byte-identical section. Preserve text before
++# and after it, including an unrelated line with no trailing newline.
++make_block() {
++    printf '%s\n' "$begin"
++    for n in $names; do printf '127.0.0.1 %s\n::1 %s\n' "$n" "$n"; done
++    printf '%s\n' "$end"
++}
++replace_hosts() {
++    tmp=$(mktemp "$hosts.boe.XXXXXX") || return 1
++    cp -p "$hosts" "$tmp" && cat "$lock/candidate" > "$tmp" &&
++        cmp -s "$tmp" "$lock/candidate" && [ ! -L "$hosts" ] &&
++        cmp -s "$hosts" "$lock/original" && mv -f "$tmp" "$hosts" || return 1
++    tmp=
++    cmp -s "$hosts" "$lock/candidate" || return 1
++    dscacheutil -flushcache >/dev/null 2>&1 || :
++}
++manage_hosts() {
++    [ -f "$hosts" ] && [ ! -L "$hosts" ] && [ "$(stat -f '%u:%l' "$hosts")" = 0:1 ] || return 1
++    cp "$hosts" "$lock/original" && make_block > "$lock/block" || return 1
++    count=$(awk 'END{print NR}' "$lock/block") || return 1
++    first=$(awk -v a="$begin" -v b="$end" -v k="$count" '
++        /TB321FU BOE OS UPDATE/ { markers++ }
++        $0==a { start=NR }
++        $0==b { stop=NR }
++        END {
++            if (!markers) print 0
++            else if (markers==2 && start>0 && stop==start+k-1) print start
++            else exit 1
++        }' "$lock/original") || return 1
++    if [ "$first" -gt 0 ]; then
++        last=$((first+count-1))
++        sed -n "${first},${last}p" "$lock/original" > "$lock/seen" &&
++            cmp -s "$lock/block" "$lock/seen" || return 1
++        if [ "$action" = restore ]; then
++            { if [ "$first" -gt 1 ]; then head -n "$((first-1))" "$lock/original" || return 1; fi
++              tail -n "+$((last+1))" "$lock/original"; } > "$lock/candidate" || return 1
++            replace_hosts || return 1
++            host_state=absent
++            return 0
++        fi
++        host_state=installed
++    else
++        host_state=absent
++    fi
++    [ "$action" != restore ] || return 0
++    # Never override an existing alias, even in a secondary column.
++    awk -v names="$names" -v start="$first" -v k="$count" '
++        BEGIN { n=split(names,v," "); for(i=1;i<=n;i++) exact[v[i]]=1 }
++        start && NR>=start && NR<start+k { next }
++        { sub(/#.*/,""); for(i=2;i<=NF;i++){ f=tolower($i); sub(/[.]$/,"",f); if(f in exact) exit 1 } }
++        ' "$lock/original" || return 1
++    if [ "$first" = 0 ] && [ "$action" != status ]; then
++        cat "$lock/block" "$lock/original" > "$lock/candidate" && replace_hosts || return 1
++        host_state=installed
++    fi
++}
++
++# Preserve the original booleans individually. No domain export, app-update
++# changes, service disabling or clearing of existing update files.
++get_bool() {
++    if v=$(defaults read "$domain" "$1" 2>/dev/null); then
++        [ "$(defaults read-type "$domain" "$1" 2>/dev/null)" = 'Type is boolean' ] || return 1
++        case "$v" in 0|1) echo "$v";; *) return 1;; esac
++    else
++        if [ -e "$domain.plist" ]; then
++            defaults read "$domain" >/dev/null 2>&1 || return 1
++            if plutil -type "$1" "$domain.plist" >/dev/null 2>&1; then return 1; fi
++        fi
++        echo absent
++    fi
++}
++preference() {
++    key=$1
++    now=$(get_bool "$key") || return 1
++    saved=$db/$key
++    if [ "$action" = status ]; then
++        echo "$key=$now"
++        [ "$now" = 0 ]
++        return
++    fi
++    if [ ! -f "$saved" ]; then
++        [ "$action" != restore ] || return 0
++        printf '%s\n' "$now" > "$db/.save" && mv "$db/.save" "$saved" || return 1
++    fi
++    prior=$(cat "$saved") || return 1
++    case "$prior" in 0|1|absent) ;; *) return 1;; esac
++    goal=0
++    if [ "$action" = restore ]; then goal=$prior; fi
++    if [ "$now" != "$goal" ]; then
++        if [ "$action" = restore ] && [ "$now" != 0 ]; then return 1; fi
++        case "$goal" in
++            absent) defaults delete "$domain" "$key" || return 1;;
++            0) defaults write "$domain" "$key" -bool false || return 1;;
++            1) defaults write "$domain" "$key" -bool true || return 1;;
++        esac
++    fi
++    [ "$(get_bool "$key")" = "$goal" ] || return 1
++    if [ "$action" = restore ]; then rm -f "$saved" || return 1; fi
++}
++rc=0
++host_state=error
++if ! manage_hosts; then host_state=conflict; rc=1; fi
++for key in $keys; do
++    if ! preference "$key"; then rc=1; fi
++done
++if [ "$action" = enable ] && [ "$rc" = 0 ]; then rm -f "$db/disabled" || exit 1; fi
++mode=on
++if [ -f "$db/disabled" ]; then mode=off; fi
++if [ "$action" = status ] && { [ "$host_state" != installed ] || [ "$mode" != on ]; }; then rc=1; fi
++echo "BOE update guard: boot=$mode hosts=$host_state result=$rc"
++exit "$rc"
+diff --git a/apps/boe-session/auto-rotate.js b/apps/boe-session/auto-rotate.js
+new file mode 100644
+index 0000000..87fd470
+--- /dev/null
++++ b/apps/boe-session/auto-rotate.js
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Source: TB321FU apps/turn-screen/auto.js and apps/boe-session/rotate.js.
++// The packer appends the existing one-panel, read-back-checked rotate helper.
++function orientationFilter() {
++    let last, candidate, count = 0, after = 0, previous = -1;
++    return function (way, blocked, now) {
++        if (now < previous || now - previous > 4 || blocked) {
++            last = candidate = undefined;
++            count = 0;
++            after = now;
++        }
++        previous = now;
++        if (blocked) return null;
++        if ([0, 90, 180, 270].indexOf(way) < 0) {
++            candidate = undefined;
++            count = 0;
++            return null;
++        }
++        if (way !== candidate) { candidate = way; count = 1; return null; }
++        if (count < 3) ++count;
++        if (count < 3 || now < after || last === way) return null;
++        const first = last === undefined;
++        // Consume a transition even on failure. Do not fight manual rotation,
++        // retry a refused mode, or undo the boot angle on the first sample.
++        last = way;
++        if (first) return null;
++        after = now + 5;
++        return way;
++    };
++}
++
++function run(argv) {
++    if (argv.length) throw Error("No arguments");
++    ObjC.import("Foundation");
++    ObjC.import("CoreGraphics");
++    ObjC.bindFunction("sysctlbyname", ["int", ["char *","void *","void *","void *","unsigned long"]]);
++    const lock = ObjC.unwrap($.NSHomeDirectory()) + "/Library/Preferences/.boe-rotation-lock";
++    const words = {"AAAAAA==":0, "WgAAAA==":90, "tAAAAA==":180, "DgEAAA==":270};
++    const take = orientationFilter();
++    const bytes = $.NSMutableData.dataWithLength(4);
++    const four = $.NSData.alloc.initWithBase64EncodedStringOptions($("BAAAAAAAAAA="), 0);
++    const size = $.NSMutableData.dataWithLength(8);
++    let failures = 0;
++    for (;;) {
++        const blocked = $.NSFileManager.defaultManager.fileExistsAtPath(lock) ||
++                        $.CGDisplayIsAsleep($.CGMainDisplayID());
++        let degrees;
++        if (!blocked) {
++            size.setData(four);
++            if ($.sysctlbyname("kern.tb321fu_motion", bytes.mutableBytes, size.mutableBytes, $(), 0) === 0 &&
++                size.isEqualToData(four)) {
++                degrees = words[ObjC.unwrap(bytes.base64EncodedStringWithOptions(0))];
++            }
++        }
++        const goal = take(degrees, blocked, Number($.NSProcessInfo.processInfo.systemUptime));
++        if (goal !== null && !$.NSFileManager.defaultManager.fileExistsAtPath(lock) &&
++            !$.CGDisplayIsAsleep($.CGMainDisplayID())) {
++            try {
++                rotatePanel([String(goal)]);
++                failures = 0;
++            } catch (_) {
++                // Leave Restore Landscape available even on unsupported rotations.
++                if (++failures >= 2) return;
++            }
++        }
++        delay(blocked ? 2 : 0.75);
++    }
++}
+diff --git a/apps/boe-session/policy.sh b/apps/boe-session/policy.sh
+new file mode 100755
+index 0000000..f0728b5
+--- /dev/null
++++ b/apps/boe-session/policy.sh
+@@ -0,0 +1,47 @@
++#!/bin/sh
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Source: TB321FU BOE 0022 USB role and Wi-Fi observations. No hardware I/O.
++reset_policy() {
++    attached=unknown; gateway=; recent_ok=0; window=0; used=0; drops=0
++    attempts=0; nextprobe=0; nextreset=0; lasttick=0
++}
++# Parameters: uptime seconds, dock presence, active DHCP router on en0,
++# previous probe result (ok, fail, skip). The result refers to the current router.
++step_policy() {
++    now=$1; dock=$2; router=$3; probe=$4
++    decision=idle
++    if [ "$now" -lt "$lasttick" ] || [ $((now-lasttick)) -gt 55 ];then
++        window=0; drops=0; recent_ok=0; nextprobe=0
++    fi
++    lasttick=$now
++    if [ "$dock" != "$attached" ]; then
++        if [ "$attached" = 0 ] && [ "$dock" = 1 ]; then
++            window=$((now+150)); used=0; nextprobe=0
++        else window=0; fi
++        drops=0; attached=$dock
++    fi
++    if [ "$router" != "$gateway" ] || [ -z "$router" ];then
++        recent_ok=0; drops=0; gateway=$router; nextprobe=0
++    fi
++    [ -n "$router" ] && [ "$now" -ge "$nextprobe" ] || return 0
++    if [ "$dock" = 1 ] && { [ "$now" -gt "$window" ] || [ "$used" = 1 ]; }; then
++        drops=0; return 0
++    fi
++    if [ "$probe" = skip ];then decision=probe;return 0;fi
++    if [ "$dock" = 1 ];then nextprobe=$((now+4));else nextprobe=$((now+30));fi
++    if [ "$probe" = ok ];then recent_ok=$now; drops=0;return 0;fi
++    if [ "$probe" != fail ] || [ "$dock" != 1 ] || [ "$recent_ok" = 0 ] ||
++       [ $((now-recent_ok)) -gt 100 ] || [ "$attempts" -ge 2 ] ||
++       [ "$now" -lt "$nextreset" ] || [ "$used" = 1 ];then drops=0;return 0;fi
++    drops=$((drops+1))
++    if [ "$drops" -ge 5 ];then
++        used=1; attempts=$((attempts+1)); nextreset=$((now+300))
++        drops=0; recent_ok=0; decision=recover
++    fi
++}
++# A fresh kernel reports BO7 11 <reason> <wait> <joins> <transient> <unsafe>.
++# Legacy or busy drivers, client teardown and repeated failures get no new process.
++can_start_worker() {
++    [ "$1" = 0 ] && [ "$2" = 0 ] && [ "$3" -lt 2 ] &&
++        [ "$4" -lt 2 ] && [ "$5" -ge 3 ] && [ "$6" -ge 150 ]
++}
+diff --git a/apps/boe-session/rotation-lock.sh b/apps/boe-session/rotation-lock.sh
+new file mode 100755
+index 0000000..94dea42
+--- /dev/null
++++ b/apps/boe-session/rotation-lock.sh
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Lock the current orientation for the active BOE console user only.
++set -eu
++[ "$(id -u)" = 501 ] && [ "$(stat -f '%u' /dev/console)" = 501 ] || exit 65
++dir="$HOME/Library/Preferences"
++[ -d "$dir" ] && [ ! -L "$dir" ] || exit 66
++lock="$dir/.boe-rotation-lock"
++[ ! -L "$lock" ] || exit 67
++if [ -d "$lock" ]; then
++    rmdir "$lock"
++    echo '已开启自动旋转。保持当前方向几秒，再转动平板。'
++else
++    mkdir -m 700 "$lock"
++    echo '已锁定当前方向。再次运行即可开启自动旋转。'
++fi
+diff --git a/tests/boe-session/auto-rotate.js b/tests/boe-session/auto-rotate.js
+new file mode 100644
+index 0000000..35fd067
+--- /dev/null
++++ b/tests/boe-session/auto-rotate.js
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Host harness for the BOE orientation decision logic.
++const assert = require('node:assert/strict');
++const vm = require('node:vm');
++const fs = require('node:fs');
++const source = fs.readFileSync(process.argv[2], 'utf8');
++const context = vm.createContext({});
++vm.runInContext(source, context);
++const filter = context.orientationFilter();
++let seconds = 0;
++function feed(way, n = 1, locked = false) {
++    const changes = [];
++    for (let i=0; i<n; i++) {
++        const a = filter(way, locked, seconds += 0.75);
++        if (a !== null) changes.push(a);
++    }
++    return changes;
++}
++assert.deepEqual(feed(0,10),[]);
++assert.deepEqual(feed(90,2),[]);
++assert.deepEqual(feed(-1,2),[]);
++assert.deepEqual(feed(90,3),[90]);
++assert.deepEqual(feed(180,3),[]);
++assert.deepEqual(feed(270,9),[270]);
++assert.deepEqual(feed(180,20,true),[]);
++assert.deepEqual(feed(180,8),[]);
++assert.deepEqual(feed(0,10),[0]);
++seconds+=60;
++assert.deepEqual(feed(270,7),[]);
++assert.deepEqual(feed(180,10),[180]);
++assert.deepEqual(feed(180,20000),[]);
++assert.deepEqual(feed(45,8),[]);
++assert.deepEqual(feed(90,10),[90]);
++assert.deepEqual(feed(180,10),[180]);
++console.log("PASS rotation debounce, startup, sleep, lock, manual precedence, invalid input and 20,000 unchanged samples");
++
++// With the merged helper, drive the actual watcher against mock JXA bridges.
++// Exercise the 4-byte sysctl ABI, lock, OS sleep gate and bounded failures.
++if (typeof context.rotatePanel === "function") {
++    const v = { mutableBytes: {},base64EncodedStringWithOptions() {
++        const out = Buffer.alloc(4);
++        out.writeInt32LE(angle);
++        return out.toString("base64");
++    }};
++    const length = {mutableBytes:{}, setData(){}, isEqualToData(){return !short;}};
++    const target = [], stop = {};
++    let angle = 90, locked = false, dark = false, short = false, queries = 0, awake=0, i=0;
++    const seq = [];
++    function group(a,n,tag) { for(let k=0; k<n; ++k)seq.push([a,tag]); }
++    group(90,4);group(0,4); group(90,8,'lock'); group(0,4);
++    group(270,6,'sleep');group(270,6); group(0,5,'short');
++    group(-1,3);group(180,8);group(90,8);group(0,8);group(270,10);
++    context.ObjC={import(){},bindFunction(){},unwrap:x=>x};
++    context.$=Object.assign(x=>x,{
++        NSHomeDirectory:()=>"/test", NSProcessInfo:{processInfo:{get systemUptime(){return awake;}}},
++        NSMutableData:{dataWithLength:n=>n===4?v:length},
++        NSData:{alloc:{initWithBase64EncodedStringOptions:()=>({})}},
++        NSFileManager:{defaultManager:{fileExistsAtPath:p=>{assert.equal(p,"/test/Library/Preferences/.boe-rotation-lock");return locked;}}},
++        CGMainDisplayID:()=>1,CGDisplayIsAsleep:()=>dark,
++        sysctlbyname:(key,b,s,_,n)=>{
++            assert.equal(key,"kern.tb321fu_motion");assert.equal(b,v.mutableBytes);
++            assert.equal(length.mutableBytes,s);assert.equal(n,0);assert(!locked && !dark);
++            ++queries;return 0;
++        }
++    });
++    context.delay=dt=>{
++        if(++i>=seq.length)throw stop;
++        awake+=dt;
++        angle=seq[i][0];locked=seq[i][1]==="lock";dark=seq[i][1]==="sleep";short=seq[i][1]==="short";
++    };
++    context.rotatePanel=([a])=>{target.push(a);if(target.length>=3)throw Error("refused");};
++    context.run([]);
++    assert.deepEqual(target,["0","180","90","0"]);
++    assert(queries>20 && i<seq.length);
++    console.log("PASS watcher with mock JXA bridge, 4-byte samples, display sleep, lock and bounded refusals");
++}
