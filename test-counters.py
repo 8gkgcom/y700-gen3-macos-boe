@@ -59,13 +59,32 @@ class CounterTests(unittest.TestCase):
         self.assertIsNone(gpu['last_coherent'])
         self.assertEqual(gpu['incomplete_reports'],1)
 
+    def test_launcher_return_without_exit(self):
+        def copies(n):
+            return f'BOE perf: copies {n} total {n} late60 0 late30 0 wait 0 map 0 release 0 full 0'
+        rows=['BOE GPU: start','BOE GPU: ready',copies(10),copies(12),'BOE GPU: return 137',
+              copies(23),'BOE GPU: jobs 64 source 1280 us 500']
+        _,gpu=summary(rows)
+        self.assertEqual(gpu['after_ready_deltas']['copies'],2)
+        self.assertFalse(gpu['worker_samples'])
+        self.assertIsNone(gpu['exit_code'])
+        self.assertEqual(gpu['launcher_return'],137)
+
+    def test_launcher_status(self):
+        _,gpu=summary(['BOE GPU: return 80'])
+        self.assertEqual((gpu['starts'],gpu['launcher_return'],gpu['faults_or_fallbacks']),(0,80,0))
+        _,gpu=summary(['BOE GPU: start','BOE GPU: exit 2','BOE GPU: return 2'])
+        self.assertEqual((gpu['exit_code'],gpu['launcher_return'],gpu['faults_or_fallbacks']),(2,2,1))
+        self.assertIsNone(motion.parse('BOE GPU: return 256'))
+
     def test_restart(self):
         markers=['BOE GPU: start','BOE GPU: ready','BOE GPU: jobs 8 source 1600 us 1700',
-            'BOE GPU: exit 2','BOE GPU: start','BOE GPU: ready','BOE GPU: jobs 1 source 1280 us 500']
+            'BOE GPU: exit 2','BOE GPU: return 2','BOE GPU: start','BOE GPU: ready','BOE GPU: jobs 1 source 1280 us 500']
         _,gpu=summary(markers)
         self.assertEqual(gpu['starts'],2)
         self.assertNotIn('1600',gpu['worker_samples'])
         self.assertIsNone(gpu['exit_code'])
+        self.assertIsNone(gpu['launcher_return'])
         self.assertEqual(gpu['worker_samples']['1280']['last_job'],1)
 
     def test_unrelated_or_invalid(self):
